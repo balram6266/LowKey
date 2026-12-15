@@ -2,6 +2,7 @@ package com.lowkey.music.ui.screens.home
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.lowkey.music.data.local.prefs.LocalProfilePhoto
 import com.lowkey.music.data.local.prefs.UserPreferencesRepository
 import com.lowkey.music.data.repository.ActiveDownloadItem
 import com.lowkey.music.data.repository.LocalAudioScanner
@@ -72,6 +73,8 @@ class HomeViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
     val accountState: StateFlow<YtMusicAccount> = preferencesRepository.ytMusicAccount
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), YtMusicAccount())
+    val localProfilePhoto: StateFlow<LocalProfilePhoto> = preferencesRepository.localProfilePhoto
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LocalProfilePhoto())
 
     private val _scannedLocalTracks = MutableStateFlow<List<Track>>(emptyList())
     val offlineTracks: StateFlow<List<Track>> = kotlinx.coroutines.flow.combine(

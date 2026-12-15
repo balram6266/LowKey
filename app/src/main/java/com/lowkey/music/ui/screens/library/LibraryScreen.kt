@@ -81,6 +81,7 @@ import com.lowkey.music.domain.model.Track
 import com.lowkey.music.ui.components.BespokeArtwork
 import com.lowkey.music.ui.components.DeleteDownloadDialog
 import com.lowkey.music.ui.components.TrackRowItem
+import com.lowkey.music.ui.components.UserProfileAvatar
 import com.lowkey.music.ui.screens.playlist.CreatePlaylistDialog
 import com.lowkey.music.ui.theme.LocalDynamicPalette
 import com.lowkey.music.ui.theme.LowKeyColors
@@ -101,6 +102,7 @@ fun LibraryScreen(
 ) {
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val account by viewModel.account.collectAsStateWithLifecycle()
+    val localPhoto by viewModel.localProfilePhoto.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
     val likedTracks by viewModel.likedTracks.collectAsStateWithLifecycle()
@@ -177,29 +179,13 @@ fun LibraryScreen(
                 .padding(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (!account.avatarUrl.isNullOrBlank()) {
-                BespokeArtwork(
-                    artworkUrl = account.avatarUrl,
-                    contentDescription = account.displayName,
-                    cornerRadius = 24.dp,
-                    modifier = Modifier.size(44.dp)
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(LowKeyColors.ElevatedSlate),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AccountCircle,
-                        contentDescription = null,
-                        tint = palette.tertiaryAccent,
-                        modifier = Modifier.size(26.dp)
-                    )
-                }
-            }
+            UserProfileAvatar(
+                localPhoto = localPhoto,
+                remoteAvatarUrl = account.avatarUrl,
+                displayName = account.displayName,
+                accentColor = palette.tertiaryAccent,
+                size = 44.dp
+            )
 
             Spacer(modifier = Modifier.width(12.dp))
 
@@ -213,7 +199,7 @@ fun LibraryScreen(
                 )
                 Text(
                     text = if (account.isConnected) {
-                        account.handle ?: "Synced • Tap to refresh library"
+                        account.email ?: account.handle ?: "Synced • Tap to refresh library"
                     } else {
                         "Sync Liked Songs, Playlists & Quick Picks"
                     },

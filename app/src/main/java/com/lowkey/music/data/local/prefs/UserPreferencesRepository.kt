@@ -35,7 +35,11 @@ data class AudioSettings(
     val pureAmoledMode: Boolean = false,
     val isDarkModeEnabled: Boolean = false,
     val isLiquidGlassEnabled: Boolean = true,
-    val activeTheme: AppTheme = AppTheme.LIQUID_GLASS
+    val activeTheme: AppTheme = AppTheme.LIQUID_GLASS,
+    val downloadQuality: AudioQualityTier = AudioQualityTier.MAXIMUM,
+    val downloadWifiOnly: Boolean = false,
+    val fastParallelDownloads: Boolean = true,
+    val embedMetadataOnDownload: Boolean = true
 )
 
 data class LocalProfilePhoto(
@@ -66,6 +70,11 @@ class UserPreferencesRepository @Inject constructor(
         val DISMISSED_UPDATE_VERSION = stringPreferencesKey("dismissed_update_version")
         val NOTIFIED_UPDATE_TAG = stringPreferencesKey("notified_update_tag")
         val LAST_SEEN_VERSION_CODE = intPreferencesKey("last_seen_version_code")
+
+        val DOWNLOAD_QUALITY = stringPreferencesKey("download_quality")
+        val DOWNLOAD_WIFI_ONLY = booleanPreferencesKey("download_wifi_only")
+        val FAST_PARALLEL_DOWNLOADS = booleanPreferencesKey("fast_parallel_downloads")
+        val EMBED_METADATA_ON_DOWNLOAD = booleanPreferencesKey("embed_metadata_on_download")
 
         val EQ_ENABLED = booleanPreferencesKey("eq_enabled")
         val EQ_PRESET = stringPreferencesKey("eq_preset")
@@ -104,7 +113,12 @@ class UserPreferencesRepository @Inject constructor(
             pureAmoledMode = rawDark,
             isDarkModeEnabled = rawDark,
             isLiquidGlassEnabled = rawGlass,
-            activeTheme = resolvedTheme
+            activeTheme = resolvedTheme,
+            downloadQuality = prefs[Keys.DOWNLOAD_QUALITY]?.let { runCatching { AudioQualityTier.valueOf(it) }.getOrNull() }
+                ?: AudioQualityTier.MAXIMUM,
+            downloadWifiOnly = prefs[Keys.DOWNLOAD_WIFI_ONLY] ?: false,
+            fastParallelDownloads = prefs[Keys.FAST_PARALLEL_DOWNLOADS] ?: true,
+            embedMetadataOnDownload = prefs[Keys.EMBED_METADATA_ON_DOWNLOAD] ?: true
         )
     }
 
@@ -282,6 +296,22 @@ class UserPreferencesRepository @Inject constructor(
         context.lowKeyDataStore.edit { prefs ->
             prefs[Keys.LAST_SEEN_VERSION_CODE] = versionCode
         }
+    }
+
+    suspend fun setDownloadQuality(tier: AudioQualityTier) {
+        context.lowKeyDataStore.edit { it[Keys.DOWNLOAD_QUALITY] = tier.name }
+    }
+
+    suspend fun setDownloadWifiOnly(enabled: Boolean) {
+        context.lowKeyDataStore.edit { it[Keys.DOWNLOAD_WIFI_ONLY] = enabled }
+    }
+
+    suspend fun setFastParallelDownloads(enabled: Boolean) {
+        context.lowKeyDataStore.edit { it[Keys.FAST_PARALLEL_DOWNLOADS] = enabled }
+    }
+
+    suspend fun setEmbedMetadataOnDownload(enabled: Boolean) {
+        context.lowKeyDataStore.edit { it[Keys.EMBED_METADATA_ON_DOWNLOAD] = enabled }
     }
 
     suspend fun saveEqState(state: EqState) {

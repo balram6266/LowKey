@@ -177,7 +177,7 @@ class LowKeyPlaybackService : MediaSessionService() {
         }
 
         val renderersFactory = DefaultRenderersFactory(this)
-            .setEnableAudioFloatOutput(true)
+            .setEnableAudioFloatOutput(false)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
 
         val loadControl = DefaultLoadControl.Builder()
@@ -194,6 +194,7 @@ class LowKeyPlaybackService : MediaSessionService() {
             .setMediaSourceFactory(DefaultMediaSourceFactory(resolvingFactory))
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
             .apply {
@@ -284,16 +285,21 @@ class LowKeyPlaybackService : MediaSessionService() {
 
                 val qualityPair = settings.wifiQuality to settings.mobileQuality
                 if (lastQualityPair != null && lastQualityPair != qualityPair && player.mediaItemCount > 0) {
-                    // Force ExoPlayer to tear down & re-resolve the MediaSource at exact current position
-                    val idx = player.currentMediaItemIndex
-                    val pos = player.currentPosition.coerceAtLeast(0L)
-                    val wasPlaying = player.playWhenReady
-                    if (idx in 0 until player.mediaItemCount) {
-                        val items = (0 until player.mediaItemCount).map { player.getMediaItemAt(it) }
-                        player.stop()
-                        player.setMediaItems(items, idx, pos)
-                        player.prepare()
-                        player.playWhenReady = wasPlaying
+                    val activeTrackId = player.currentMediaItem?.mediaId
+                    val activeResolved = audioFormatMonitor.getResolvedStream(activeTrackId)
+                    val isOfflineActive = activeResolved?.codecLabel?.startsWith("OFFLINE", ignoreCase = true) == true
+                    if (!isOfflineActive) {
+                        // Force ExoPlayer to tear down & re-resolve the online MediaSource at exact current position
+                        val idx = player.currentMediaItemIndex
+                        val pos = player.currentPosition.coerceAtLeast(0L)
+                        val wasPlaying = player.playWhenReady
+                        if (idx in 0 until player.mediaItemCount) {
+                            val items = (0 until player.mediaItemCount).map { player.getMediaItemAt(it) }
+                            player.stop()
+                            player.setMediaItems(items, idx, pos)
+                            player.prepare()
+                            player.playWhenReady = wasPlaying
+                        }
                     }
                 }
                 lastQualityPair = qualityPair
@@ -319,7 +325,6 @@ class LowKeyPlaybackService : MediaSessionService() {
             val sessionId = exoPlayer?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
             if (sessionId != C.AUDIO_SESSION_ID_UNSET) {
                 audioEffectsController.attachToSession(sessionId)
-                audioEffectsController.reapplyToCurrentSession()
             }
             serviceScope.launch(Dispatchers.IO) {
                 lowKeyDao.recordPlay(trackId)

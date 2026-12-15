@@ -116,6 +116,7 @@ class YouTubeMusicRepository @Inject constructor(
     }
 
     override suspend fun resolveDownloadStream(trackId: String): StreamSource? = withContext(Dispatchers.IO) {
+        val downloadTier = preferencesRepository.audioSettings.first().downloadQuality
         val watchUrl = "https://music.youtube.com/watch?v=$trackId"
         val streamInfo = runCatching {
             StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
@@ -124,13 +125,14 @@ class YouTubeMusicRepository @Inject constructor(
         val audioStreams = streamInfo.audioStreams.filter { !it.content.isNullOrBlank() }
         if (audioStreams.isEmpty()) return@withContext null
 
-        // Prefer M4A / AAC for universal MediaStore Audio + Files app visibility & cover art embedding
+        // Prefer M4A / AAC matching the user's Download Quality tier for universal MediaStore + Files visibility
         val m4aStreams = audioStreams.filter {
             it.format == MediaFormat.M4A || it.format?.mimeType?.contains("mp4", true) == true
         }
-        val selected = (m4aStreams.ifEmpty { audioStreams })
-            .sortedByDescending { normalizeKbps(it) }
-            .firstOrNull() ?: return@withContext null
+        val pool = m4aStreams.ifEmpty { audioStreams }
+        val selected = selectAudioStreamForTier(pool, downloadTier)
+            ?: pool.maxByOrNull { normalizeKbps(it) }
+            ?: return@withContext null
 
         val isOpus = selected.format == MediaFormat.WEBMA_OPUS || selected.codec.orEmpty().contains("opus", true)
         val bitrate = normalizeKbps(selected)
@@ -142,8 +144,8 @@ class YouTubeMusicRepository @Inject constructor(
             bitrateKbps = bitrate,
             sampleRateHz = if (isOpus) 48_000 else 44_100,
             codecLabel = codecLabel,
-            isHiRes = bitrate >= 250,
-            qualityTier = AudioQualityTier.MAXIMUM
+            isHiRes = bitrate >= 250 || downloadTier == AudioQualityTier.MAXIMUM,
+            qualityTier = downloadTier
         )
     }
 

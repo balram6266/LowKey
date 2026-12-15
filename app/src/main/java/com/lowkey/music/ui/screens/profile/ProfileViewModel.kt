@@ -26,6 +26,7 @@ import javax.inject.Inject
 enum class ProfileSubpage {
     MAIN,
     STREAMING_QUALITY,
+    DOWNLOAD_SETTINGS,
     EQUALIZER_AUDIO_EFFECTS,
     APPEARANCE_VISUALS,
     ABOUT
@@ -136,6 +137,26 @@ class ProfileViewModel @Inject constructor(
 
     fun setInfiniteRadio(enabled: Boolean) {
         viewModelScope.launch { preferencesRepository.setInfiniteRadio(enabled) }
+    }
+
+    fun setDownloadQuality(tier: AudioQualityTier) {
+        viewModelScope.launch { preferencesRepository.setDownloadQuality(tier) }
+    }
+
+    fun setDownloadWifiOnly(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setDownloadWifiOnly(enabled) }
+    }
+
+    fun setFastParallelDownloads(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setFastParallelDownloads(enabled) }
+    }
+
+    fun setEmbedMetadataOnDownload(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setEmbedMetadataOnDownload(enabled) }
+    }
+
+    fun clearAllDownloads() {
+        viewModelScope.launch { downloadManager.deleteAllDownloads() }
     }
 
     private val _offlineStorageMb = MutableStateFlow(0f)

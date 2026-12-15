@@ -6,14 +6,15 @@ import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
  * Pure-Kotlin lossless MP4/M4A iTunes metadata & cover art embedder plus duration prober.
- * Preserves all mdat chunk offsets by converting a preceding moov box to 'free' and
- * appending the updated moov at EOF when needed.
+ * Keeps 'moov' in its original position (before 'sidx'/'moof'/'mdat') and updates 'stco'/'co64'
+ * (and any absolute 'tfhd' base_data_offset) cleanly so playback starts with audio at 0:00.
  */
 object AudioMetadataTagger {
 
@@ -53,48 +54,208 @@ object AudioMetadataTagger {
         coverArtBytes: ByteArray?
     ): Boolean {
         if (!file.exists() || file.length() < 16L) return false
-        return runCatching {
-            RandomAccessFile(file, "rw").use { raf ->
-                val fileLen = raf.length()
-                val boxes = readTopLevelBoxes(raf, fileLen)
-                val moov = boxes.firstOrNull { it.type == "moov" } ?: return@use false
-                val mdat = boxes.firstOrNull { it.type == "mdat" }
+        val tempOut = File(file.parentFile, "${file.name}.tagtmp")
+        val ok = runCatching {
+            val fileLen = file.length()
+            val boxes: List<BoxInfo>
+            val moov: BoxInfo
+            val moovPayload: ByteArray
 
+            RandomAccessFile(file, "r").use { raf ->
+                boxes = readTopLevelBoxes(raf, fileLen)
+                moov = boxes.firstOrNull { it.type == "moov" } ?: return@runCatching false
                 val moovPayloadSize = (moov.size - moov.headerSize).toInt()
-                if (moovPayloadSize <= 0 || moovPayloadSize > 20 * 1024 * 1024) return@use false
-
-                val moovPayload = ByteArray(moovPayloadSize)
+                if (moovPayloadSize <= 0 || moovPayloadSize > 20 * 1024 * 1024) return@runCatching false
+                moovPayload = ByteArray(moovPayloadSize)
                 raf.seek(moov.offset + moov.headerSize)
                 raf.readFully(moovPayload)
+            }
 
-                val keptChildren = stripChildBox(moovPayload, "udta")
-                val ilstPayload = buildIlstPayload(
-                    title = title,
-                    artist = artist,
-                    album = album,
-                    genre = genre,
-                    coverArtBytes = coverArtBytes
-                )
-                val udtaBox = buildUdtaBox(ilstPayload)
-                val newMoov = wrapBox("moov", keptChildren + udtaBox)
+            val keptChildren = stripChildBox(moovPayload, "udta")
+            val ilstPayload = buildIlstPayload(
+                title = title,
+                artist = artist,
+                album = album,
+                genre = genre,
+                coverArtBytes = coverArtBytes
+            )
+            val udtaBox = buildUdtaBox(ilstPayload)
+            val updatedMoovPayload = keptChildren + udtaBox
+            val newMoov = wrapBox("moov", updatedMoovPayload)
 
-                val moovIsAfterMdat = mdat == null || moov.offset > mdat.offset
-                val moovIsLast = boxes.lastOrNull()?.offset == moov.offset
+            val oldMoovEnd = moov.offset + moov.size
+            val delta = newMoov.size.toLong() - moov.size
 
-                if (moovIsAfterMdat && moovIsLast) {
+            // Shift any chunk offsets inside newMoov that point at bytes after oldMoovEnd
+            if (delta != 0L) {
+                shiftMoovChunkOffsets(newMoov, minTargetOffset = oldMoovEnd, delta = delta)
+            }
+
+            val hasTailBoxes = oldMoovEnd < fileLen
+            if (!hasTailBoxes) {
+                // moov is already at EOF: overwrite in place
+                RandomAccessFile(file, "rw").use { raf ->
                     raf.seek(moov.offset)
                     raf.write(newMoov)
                     raf.setLength(moov.offset + newMoov.size)
-                } else {
-                    // Convert original moov header type to 'free' so mdat stco/co64 offsets stay intact
-                    raf.seek(moov.offset + 4L)
-                    raf.write(byteArrayOf('f'.code.toByte(), 'r'.code.toByte(), 'e'.code.toByte(), 'e'.code.toByte()))
-                    raf.seek(fileLen)
-                    raf.write(newMoov)
                 }
-                true
+                return@runCatching true
             }
+
+            // Stream file into tempOut keeping moov in-place before sidx/moof/mdat
+            RandomAccessFile(file, "r").use { src ->
+                FileOutputStream(tempOut).buffered(64 * 1024).use { out ->
+                    // 1. Copy everything before moov (e.g. ftyp)
+                    copyRange(src, 0L, moov.offset, out)
+                    // 2. Write new moov at its exact original offset
+                    out.write(newMoov)
+                    // 3. Copy boxes after oldMoovEnd, shifting any absolute tfhd base_data_offset in moof boxes
+                    if (delta != 0L && boxes.any { it.type == "moof" && it.offset >= oldMoovEnd }) {
+                        var cursor = oldMoovEnd
+                        for (box in boxes) {
+                            if (box.offset < oldMoovEnd) continue
+                            if (box.offset > cursor) {
+                                copyRange(src, cursor, box.offset - cursor, out)
+                            }
+                            if (box.type == "moof" && box.size <= 8L * 1024L * 1024L) {
+                                val moofBytes = ByteArray(box.size.toInt())
+                                src.seek(box.offset)
+                                src.readFully(moofBytes)
+                                shiftMoofBaseDataOffsets(moofBytes, minTargetOffset = oldMoovEnd, delta = delta)
+                                out.write(moofBytes)
+                            } else {
+                                copyRange(src, box.offset, box.size, out)
+                            }
+                            cursor = box.offset + box.size
+                        }
+                        if (cursor < fileLen) {
+                            copyRange(src, cursor, fileLen - cursor, out)
+                        }
+                    } else {
+                        copyRange(src, oldMoovEnd, fileLen - oldMoovEnd, out)
+                    }
+                    out.flush()
+                }
+            }
+
+            if (!tempOut.exists() || tempOut.length() <= 0L) return@runCatching false
+            if (!file.delete() || !tempOut.renameTo(file)) {
+                tempOut.copyTo(file, overwrite = true)
+                tempOut.delete()
+            }
+            true
         }.getOrDefault(false)
+
+        if (!ok) {
+            runCatching { tempOut.delete() }
+        }
+        return ok
+    }
+
+    private fun copyRange(src: RandomAccessFile, offset: Long, length: Long, out: java.io.OutputStream) {
+        if (length <= 0L) return
+        src.seek(offset)
+        val buf = ByteArray(64 * 1024)
+        var remaining = length
+        while (remaining > 0L) {
+            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+            val read = src.read(buf, 0, toRead)
+            if (read <= 0) break
+            out.write(buf, 0, read)
+            remaining -= read
+        }
+    }
+
+    /**
+     * Walks inside a serialized 'moov' box byte array and shifts all 'stco' / 'co64' entries >= minTargetOffset.
+     */
+    private fun shiftMoovChunkOffsets(moovBytes: ByteArray, minTargetOffset: Long, delta: Long) {
+        shiftContainerBox(moovBytes, start = 8, end = moovBytes.size, minTargetOffset = minTargetOffset, delta = delta)
+    }
+
+    private fun shiftContainerBox(
+        buf: ByteArray,
+        start: Int,
+        end: Int,
+        minTargetOffset: Long,
+        delta: Long
+    ) {
+        var pos = start
+        while (pos + 8 <= end) {
+            val size = ByteBuffer.wrap(buf, pos, 4).order(ByteOrder.BIG_ENDIAN).int
+            if (size < 8 || pos + size > end) break
+            val type = String(buf, pos + 4, 4, Charsets.ISO_8859_1)
+            when (type) {
+                "trak", "mdia", "minf", "stbl" -> {
+                    shiftContainerBox(buf, pos + 8, pos + size, minTargetOffset, delta)
+                }
+                "stco" -> {
+                    // 8B header + 4B version/flags + 4B entry_count + entries (4B each)
+                    if (size >= 16) {
+                        val count = ByteBuffer.wrap(buf, pos + 12, 4).order(ByteOrder.BIG_ENDIAN).int
+                        val maxEntries = (size - 16) / 4
+                        val safeCount = count.coerceIn(0, maxEntries)
+                        val bb = ByteBuffer.wrap(buf).order(ByteOrder.BIG_ENDIAN)
+                        for (i in 0 until safeCount) {
+                            val entryOff = pos + 16 + i * 4
+                            val orig = bb.getInt(entryOff).toLong() and 0xFFFFFFFFL
+                            if (orig >= minTargetOffset) {
+                                bb.putInt(entryOff, (orig + delta).toInt())
+                            }
+                        }
+                    }
+                }
+                "co64" -> {
+                    if (size >= 16) {
+                        val count = ByteBuffer.wrap(buf, pos + 12, 4).order(ByteOrder.BIG_ENDIAN).int
+                        val maxEntries = (size - 16) / 8
+                        val safeCount = count.coerceIn(0, maxEntries)
+                        val bb = ByteBuffer.wrap(buf).order(ByteOrder.BIG_ENDIAN)
+                        for (i in 0 until safeCount) {
+                            val entryOff = pos + 16 + i * 8
+                            val orig = bb.getLong(entryOff)
+                            if (orig >= minTargetOffset) {
+                                bb.putLong(entryOff, orig + delta)
+                            }
+                        }
+                    }
+                }
+            }
+            pos += size
+        }
+    }
+
+    /**
+     * Walks a serialized 'moof' box and shifts 'tfhd' 64-bit base_data_offset if base-data-offset-present (0x01) is set.
+     */
+    private fun shiftMoofBaseDataOffsets(moofBytes: ByteArray, minTargetOffset: Long, delta: Long) {
+        var pos = 8
+        while (pos + 8 <= moofBytes.size) {
+            val size = ByteBuffer.wrap(moofBytes, pos, 4).order(ByteOrder.BIG_ENDIAN).int
+            if (size < 8 || pos + size > moofBytes.size) break
+            val type = String(moofBytes, pos + 4, 4, Charsets.ISO_8859_1)
+            if (type == "traf") {
+                var childPos = pos + 8
+                val trafEnd = pos + size
+                while (childPos + 8 <= trafEnd) {
+                    val cSize = ByteBuffer.wrap(moofBytes, childPos, 4).order(ByteOrder.BIG_ENDIAN).int
+                    if (cSize < 8 || childPos + cSize > trafEnd) break
+                    val cType = String(moofBytes, childPos + 4, 4, Charsets.ISO_8859_1)
+                    if (cType == "tfhd" && cSize >= 24) {
+                        val flags = ByteBuffer.wrap(moofBytes, childPos + 8, 4).order(ByteOrder.BIG_ENDIAN).int and 0x00FFFFFF
+                        if ((flags and 0x000001) != 0) {
+                            val bb = ByteBuffer.wrap(moofBytes).order(ByteOrder.BIG_ENDIAN)
+                            val baseOff = bb.getLong(childPos + 16)
+                            if (baseOff >= minTargetOffset) {
+                                bb.putLong(childPos + 16, baseOff + delta)
+                            }
+                        }
+                    }
+                    childPos += cSize
+                }
+            }
+            pos += size
+        }
     }
 
     private data class BoxInfo(

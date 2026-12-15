@@ -31,8 +31,8 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
-import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Info
@@ -60,28 +60,24 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil3.compose.AsyncImage
-import coil3.request.ImageRequest
 import com.lowkey.music.BuildConfig
 import com.lowkey.music.R
-import com.lowkey.music.data.local.prefs.LocalProfilePhoto
 import com.lowkey.music.domain.model.AppTheme
 import com.lowkey.music.domain.model.AudioQualityTier
 import com.lowkey.music.domain.model.DolbyAtmosMode
 import com.lowkey.music.domain.model.EqState
 import com.lowkey.music.domain.model.EqualizerPreset
 import com.lowkey.music.player.dsp.SpatializerStatus
-import com.lowkey.music.ui.components.BespokeArtwork
+import com.lowkey.music.ui.components.DeleteDownloadDialog
+import com.lowkey.music.ui.components.UserProfileAvatar
 import com.lowkey.music.ui.screens.library.YtMusicLoginDialog
 import com.lowkey.music.ui.screens.player.EqualizerAndEffectsContent
 import com.lowkey.music.ui.screens.player.NowPlayingViewModel
@@ -138,6 +134,24 @@ fun ProfileScreen(
                 onSkipSilenceChange = viewModel::setSkipSilence,
                 onInfiniteRadioChange = viewModel::setInfiniteRadio,
                 onOpenEqualizer = { onSelectSubpage(ProfileSubpage.EQUALIZER_AUDIO_EFFECTS) },
+                bottomContentPadding = bottomContentPadding
+            )
+        }
+
+        ProfileSubpage.DOWNLOAD_SETTINGS -> {
+            val usedMb by viewModel.offlineStorageMb.collectAsStateWithLifecycle()
+            val storageLeft by viewModel.deviceStorageLeftText.collectAsStateWithLifecycle()
+            DownloadSettingsSubpage(
+                settings = settings,
+                downloadedCount = downloadedTracks.size,
+                usedStorageMb = usedMb,
+                freeStorageText = storageLeft,
+                onBack = { onSelectSubpage(ProfileSubpage.MAIN) },
+                onDownloadQualityChange = viewModel::setDownloadQuality,
+                onWifiOnlyChange = viewModel::setDownloadWifiOnly,
+                onFastParallelChange = viewModel::setFastParallelDownloads,
+                onEmbedMetadataChange = viewModel::setEmbedMetadataOnDownload,
+                onClearAllDownloads = viewModel::clearAllDownloads,
                 bottomContentPadding = bottomContentPadding
             )
         }
@@ -219,11 +233,13 @@ fun ProfileScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            EditableProfileAvatar(
+                            UserProfileAvatar(
                                 localPhoto = localPhoto,
                                 remoteAvatarUrl = account.avatarUrl,
                                 displayName = account.displayName,
                                 accentColor = palette.tertiaryAccent,
+                                size = 58.dp,
+                                showEditBadge = true,
                                 onClick = { showAvatarOptions = true }
                             )
 
@@ -342,6 +358,14 @@ fun ProfileScreen(
                         )
 
                         MinimalSettingsRow(
+                            icon = Icons.Rounded.Download,
+                            iconTint = LowKeyColors.OpusTeal,
+                            title = "Downloads & Offline",
+                            subtitle = "${settings.downloadQuality.label} • ${downloadedTracks.size} saved • ${if (settings.downloadWifiOnly) "Wi-Fi only" else "5G & Wi-Fi"}",
+                            onClick = { onSelectSubpage(ProfileSubpage.DOWNLOAD_SETTINGS) }
+                        )
+
+                        MinimalSettingsRow(
                             icon = Icons.Rounded.GraphicEq,
                             iconTint = LowKeyColors.OpusTeal,
                             title = "Equalizer & Audio Effects",
@@ -456,83 +480,128 @@ fun ProfileScreen(
 }
 
 @Composable
-private fun EditableProfileAvatar(
-    localPhoto: LocalProfilePhoto,
-    remoteAvatarUrl: String?,
-    displayName: String?,
-    accentColor: Color,
-    onClick: () -> Unit
+private fun DownloadSettingsSubpage(
+    settings: com.lowkey.music.data.local.prefs.AudioSettings,
+    downloadedCount: Int,
+    usedStorageMb: Float,
+    freeStorageText: String,
+    onBack: () -> Unit,
+    onDownloadQualityChange: (AudioQualityTier) -> Unit,
+    onWifiOnlyChange: (Boolean) -> Unit,
+    onFastParallelChange: (Boolean) -> Unit,
+    onEmbedMetadataChange: (Boolean) -> Unit,
+    onClearAllDownloads: () -> Unit,
+    bottomContentPadding: Dp
 ) {
-    val context = LocalContext.current
-    val localFile = remember(localPhoto.path, localPhoto.updatedAtMs) {
-        localPhoto.path?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
-    }
-    val monogram = remember(displayName) {
-        displayName?.trim()?.firstOrNull()?.uppercaseChar()?.toString() ?: "L"
-    }
+    val palette = LocalDynamicPalette.current
+    var showClearDialog by remember { mutableStateOf(false) }
 
-    Box(
+    LazyColumn(
         modifier = Modifier
-            .size(60.dp)
-            .tactileClickable(onClick = onClick)
+            .fillMaxSize()
+            .statusBarsPadding(),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 10.dp, bottom = bottomContentPadding),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        if (localFile != null) {
-            val request = remember(localFile.absolutePath, localPhoto.updatedAtMs) {
-                ImageRequest.Builder(context)
-                    .data(localFile)
-                    .memoryCacheKey("profile_avatar_${localPhoto.updatedAtMs}")
-                    .diskCacheKey("profile_avatar_${localPhoto.updatedAtMs}")
-                    .build()
-            }
-            AsyncImage(
-                model = request,
-                contentDescription = "Profile photo",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(58.dp)
-                    .clip(CircleShape)
-                    .border(1.5.dp, accentColor.copy(alpha = 0.7f), CircleShape)
+        item {
+            SubpageHeader(title = "Downloads & Offline", eyebrow = "OFFLINE ENGINE", onBack = onBack)
+        }
+
+        item {
+            ProfileQualitySelector(
+                title = "Download Audio Quality (M4A / Opus)",
+                selected = settings.downloadQuality,
+                accent = LowKeyColors.OpusTeal,
+                onSelect = onDownloadQualityChange
             )
-        } else if (!remoteAvatarUrl.isNullOrBlank()) {
-            BespokeArtwork(
-                artworkUrl = remoteAvatarUrl,
-                contentDescription = displayName,
-                cornerRadius = 30.dp,
-                modifier = Modifier.size(58.dp)
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .size(58.dp)
-                    .clip(CircleShape)
-                    .background(accentColor.copy(alpha = 0.22f))
-                    .border(1.5.dp, accentColor.copy(alpha = 0.65f), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = monogram,
-                    style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
-                    color = LowKeyColors.InkPrimary
+        }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Download Behavior", style = MaterialTheme.typography.titleMedium, color = LowKeyColors.InkPrimary)
+
+                ToggleGlassRow(
+                    title = "Fast 5G / Wi-Fi Acceleration",
+                    subtitle = "4x parallel HTTP Range segments & background foreground service",
+                    checked = settings.fastParallelDownloads,
+                    accent = LowKeyColors.OpusTeal,
+                    onCheckedChange = onFastParallelChange
+                )
+                ToggleGlassRow(
+                    title = "Download Over Wi-Fi Only",
+                    subtitle = "Pause cellular downloads to save mobile data",
+                    checked = settings.downloadWifiOnly,
+                    accent = palette.tertiaryAccent,
+                    onCheckedChange = onWifiOnlyChange
+                )
+                ToggleGlassRow(
+                    title = "Embed Artwork & Metadata Tags",
+                    subtitle = "Save title, artist, album, genre & cover art inside each M4A file",
+                    checked = settings.embedMetadataOnDownload,
+                    accent = LowKeyColors.HiResGold,
+                    onCheckedChange = onEmbedMetadataChange
                 )
             }
         }
 
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .size(22.dp)
-                .clip(CircleShape)
-                .background(LowKeyColors.Obsidian)
-                .border(1.dp, accentColor, CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Edit,
-                contentDescription = "Edit profile photo",
-                tint = accentColor,
-                modifier = Modifier.size(12.dp)
-            )
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlass(shape = RoundedCornerShape(20.dp))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Storage & Device Folder", style = MaterialTheme.typography.titleMedium, color = LowKeyColors.InkPrimary)
+                        Text(
+                            text = "$downloadedCount songs • %.1f MB used • $freeStorageText free".format(usedStorageMb),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = LowKeyColors.InkSecondary
+                        )
+                        Text(
+                            text = "Location: Files → Music/LowKey",
+                            style = LowKeyTextStyles.TabularBadge,
+                            color = LowKeyColors.OpusTeal
+                        )
+                    }
+                }
+                if (downloadedCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .liquidGlassPill(isSelected = true, accentColor = LowKeyColors.CrimsonGlow)
+                            .tactileClickable { showClearDialog = true }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Clear All Downloaded Songs",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = LowKeyColors.CrimsonGlow
+                        )
+                    }
+                }
+            }
         }
+    }
+
+    if (showClearDialog) {
+        DeleteDownloadDialog(
+            title = "Clear All Downloads?",
+            message = "Delete all $downloadedCount downloaded songs from device storage?",
+            confirmLabel = "Delete All",
+            onConfirm = {
+                onClearAllDownloads()
+                showClearDialog = false
+            },
+            onDismiss = { showClearDialog = false }
+        )
     }
 }
 

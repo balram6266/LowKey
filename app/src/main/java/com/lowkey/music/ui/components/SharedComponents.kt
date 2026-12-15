@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.MoreVert
@@ -52,10 +54,14 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import com.lowkey.music.data.local.prefs.LocalProfilePhoto
 import com.lowkey.music.domain.model.AudioStreamFormatInfo
 import com.lowkey.music.domain.model.DownloadProgress
 import com.lowkey.music.domain.model.DownloadStatus
@@ -115,6 +121,102 @@ fun BespokeArtwork(
                 filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
                 modifier = Modifier.fillMaxSize()
             )
+        }
+    }
+}
+
+@Composable
+fun UserProfileAvatar(
+    localPhoto: LocalProfilePhoto,
+    remoteAvatarUrl: String?,
+    displayName: String?,
+    accentColor: Color,
+    size: Dp = 58.dp,
+    showEditBadge: Boolean = false,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val localFile = remember(localPhoto.path, localPhoto.updatedAtMs) {
+        localPhoto.path?.let { java.io.File(it) }?.takeIf { it.exists() && it.length() > 0L }
+    }
+    val monogram = remember(displayName) {
+        displayName?.trim()?.firstOrNull()?.uppercaseChar()?.toString() ?: "L"
+    }
+
+    Box(
+        modifier = modifier
+            .size(size)
+            .let { if (onClick != null) it.tactileClickable(onClick = onClick) else it }
+    ) {
+        when {
+            localFile != null -> {
+                val request = remember(localFile.absolutePath, localPhoto.updatedAtMs) {
+                    ImageRequest.Builder(context)
+                        .data(localFile)
+                        .memoryCacheKey("profile_avatar_${localPhoto.updatedAtMs}")
+                        .diskCacheKey("profile_avatar_${localPhoto.updatedAtMs}")
+                        .build()
+                }
+                AsyncImage(
+                    model = request,
+                    contentDescription = displayName ?: "Profile photo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(size)
+                        .clip(CircleShape)
+                        .border(1.5.dp, accentColor.copy(alpha = 0.72f), CircleShape)
+                )
+            }
+            !remoteAvatarUrl.isNullOrBlank() -> {
+                BespokeArtwork(
+                    artworkUrl = remoteAvatarUrl,
+                    contentDescription = displayName,
+                    cornerRadius = size / 2f,
+                    modifier = Modifier
+                        .size(size)
+                        .border(1.2.dp, accentColor.copy(alpha = 0.45f), CircleShape)
+                )
+            }
+            else -> {
+                Box(
+                    modifier = Modifier
+                        .size(size)
+                        .clip(CircleShape)
+                        .background(accentColor.copy(alpha = 0.22f))
+                        .border(1.2.dp, accentColor.copy(alpha = 0.65f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = monogram,
+                        style = if (size >= 40.dp) {
+                            MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                        } else {
+                            MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                        },
+                        color = LowKeyColors.InkPrimary
+                    )
+                }
+            }
+        }
+
+        if (showEditBadge) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(LowKeyColors.Obsidian)
+                    .border(1.dp, accentColor, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Edit,
+                    contentDescription = "Edit profile photo",
+                    tint = accentColor,
+                    modifier = Modifier.size(12.dp)
+                )
+            }
         }
     }
 }

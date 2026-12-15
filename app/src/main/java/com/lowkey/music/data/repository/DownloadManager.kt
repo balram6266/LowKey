@@ -5,6 +5,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -13,6 +15,7 @@ import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import com.lowkey.music.data.local.db.LowKeyDao
 import com.lowkey.music.data.local.db.TrackEntity
+import com.lowkey.music.data.local.prefs.UserPreferencesRepository
 import com.lowkey.music.domain.model.DownloadProgress
 import com.lowkey.music.domain.model.DownloadStatus
 import com.lowkey.music.domain.model.Track
@@ -57,7 +60,8 @@ class TrackDownloadManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val streamResolver: StreamResolver,
     private val lowKeyDao: LowKeyDao,
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val preferencesRepository: UserPreferencesRepository
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val concurrentTrackSemaphore = Semaphore(3)
@@ -218,11 +222,27 @@ class TrackDownloadManager @Inject constructor(
         val durationMs: Long
     )
 
+    private fun isOnWifi(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
     private suspend fun downloadInternal(track: Track): Boolean = withContext(Dispatchers.IO) {
-        // Resolve M4A-preferred download stream and fetch cover art concurrently
+        val settings = preferencesRepository.audioSettings.first()
+        if (settings.downloadWifiOnly && !isOnWifi()) {
+            return@withContext false
+        }
+
+        // Resolve download stream (matching Download Audio Quality setting) and fetch cover art concurrently
         val (stream, coverBytesDeferred) = coroutineScope {
             val s = async { runCatching { streamResolver.resolveDownloadStream(track.id) }.getOrNull() }
-            val art = async { AudioMetadataTagger.fetchArtworkBytes(okHttpClient, track.artworkUrl) }
+            val art = async {
+                if (settings.embedMetadataOnDownload) AudioMetadataTagger.fetchArtworkBytes(okHttpClient, track.artworkUrl)
+                else null
+            }
             s.await() to art
         }
 
@@ -240,7 +260,11 @@ class TrackDownloadManager @Inject constructor(
         val stagingDir = File(context.cacheDir, "dl_staging").apply { mkdirs() }
         val stagedFile = File(stagingDir, "${track.id}_${System.currentTimeMillis()}.$ext")
 
-        val downloadedOk = downloadAcceleratedToFile(track.id, stream.url, stagedFile)
+        val downloadedOk = if (settings.fastParallelDownloads) {
+            downloadAcceleratedToFile(track.id, stream.url, stagedFile)
+        } else {
+            downloadSingleStreamToFile(track.id, stream.url, stagedFile)
+        }
         if (!downloadedOk || !stagedFile.exists() || stagedFile.length() <= 0L) {
             coverBytesDeferred.cancel()
             runCatching { stagedFile.delete() }
@@ -250,7 +274,7 @@ class TrackDownloadManager @Inject constructor(
         val resolvedDurationMs = track.durationMs.takeIf { it > 0L }
             ?: AudioMetadataTagger.probeDurationMs(stagedFile)
 
-        if (!isWebm) {
+        if (!isWebm && settings.embedMetadataOnDownload) {
             val coverBytes = coverBytesDeferred.await()
             AudioMetadataTagger.embedMp4Metadata(
                 file = stagedFile,

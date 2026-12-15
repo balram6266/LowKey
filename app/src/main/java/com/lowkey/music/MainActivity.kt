@@ -52,6 +52,7 @@ import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lowkey.music.BuildConfig
+import com.lowkey.music.data.local.prefs.LocalProfilePhoto
 import com.lowkey.music.data.remote.update.AppUpdateState
 import com.lowkey.music.data.remote.update.UpdateCheckWorker
 import com.lowkey.music.domain.model.ArtistTarget
@@ -60,6 +61,7 @@ import com.lowkey.music.domain.model.Track
 import com.lowkey.music.jam.JamRole
 import com.lowkey.music.ui.components.AppUpdateDialog
 import com.lowkey.music.ui.components.AppUpdateViewModel
+import com.lowkey.music.ui.components.UserProfileAvatar
 import com.lowkey.music.ui.components.WhatsNewDialog
 import com.lowkey.music.ui.screens.artist.ArtistProfileScreen
 import com.lowkey.music.ui.screens.home.HomeScreen
@@ -201,6 +203,8 @@ private fun LowKeyRootApp(
     val spatializerStatus by nowPlayingViewModel.spatializerStatus.collectAsStateWithLifecycle()
     val audioSettings by libraryViewModel.audioSettings.collectAsStateWithLifecycle()
     val userPlaylists by libraryViewModel.playlists.collectAsStateWithLifecycle()
+    val account by libraryViewModel.account.collectAsStateWithLifecycle()
+    val localPhoto by libraryViewModel.localProfilePhoto.collectAsStateWithLifecycle()
     val homeUiState by homeViewModel.uiState.collectAsStateWithLifecycle()
     val jamState by jamViewModel.jamState.collectAsStateWithLifecycle()
     val updateState by appUpdateViewModel.updateState.collectAsStateWithLifecycle()
@@ -346,6 +350,9 @@ private fun LowKeyRootApp(
                                         libraryViewModel.selectTab(LibraryTab.DOWNLOADS)
                                         navigateToRoute(LowKeyRoute.LIBRARY)
                                     },
+                                    onOpenProfile = {
+                                        navigateToRoute(LowKeyRoute.PROFILE)
+                                    },
                                     isJamActive = jamState.role != JamRole.NONE,
                                     jamParticipantCount = jamState.participants.size,
                                     bottomContentPadding = bottomPadding,
@@ -412,6 +419,9 @@ private fun LowKeyRootApp(
 
                 FloatingLiquidNavBar(
                     currentRoute = currentRoute,
+                    localPhoto = localPhoto,
+                    remoteAvatarUrl = account.avatarUrl,
+                    displayName = account.displayName,
                     onSelectRoute = navigateToRoute
                 )
             }
@@ -512,6 +522,9 @@ private fun LowKeyRootApp(
 @Composable
 private fun FloatingLiquidNavBar(
     currentRoute: LowKeyRoute,
+    localPhoto: LocalProfilePhoto,
+    remoteAvatarUrl: String?,
+    displayName: String?,
     onSelectRoute: (LowKeyRoute) -> Unit
 ) {
     val palette = LocalDynamicPalette.current
@@ -551,12 +564,24 @@ private fun FloatingLiquidNavBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
-                        imageVector = route.icon,
-                        contentDescription = route.label,
-                        tint = if (selected) LowKeyColors.InkPrimary else LowKeyColors.InkSecondary,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    val hasProfileAvatar = route == LowKeyRoute.PROFILE &&
+                        (!localPhoto.path.isNullOrBlank() || !remoteAvatarUrl.isNullOrBlank())
+                    if (hasProfileAvatar) {
+                        UserProfileAvatar(
+                            localPhoto = localPhoto,
+                            remoteAvatarUrl = remoteAvatarUrl,
+                            displayName = displayName,
+                            accentColor = if (selected) palette.tertiaryAccent else LowKeyColors.InkSecondary,
+                            size = 22.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = route.icon,
+                            contentDescription = route.label,
+                            tint = if (selected) LowKeyColors.InkPrimary else LowKeyColors.InkSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                     if (selected) {
                         Text(
                             text = route.label,

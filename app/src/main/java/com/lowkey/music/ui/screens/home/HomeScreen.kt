@@ -73,6 +73,7 @@ import com.lowkey.music.domain.model.Track
 import com.lowkey.music.ui.components.BespokeArtwork
 import com.lowkey.music.ui.components.DeleteDownloadDialog
 import com.lowkey.music.ui.components.TrackRowItem
+import com.lowkey.music.ui.components.UserProfileAvatar
 import com.lowkey.music.ui.theme.LocalDynamicPalette
 import com.lowkey.music.ui.theme.LowKeyColors
 import com.lowkey.music.ui.theme.LowKeyTextStyles
@@ -92,6 +93,7 @@ fun HomeScreen(
     onOpenJam: () -> Unit,
     onOpenAiPlaylist: () -> Unit,
     onOpenDownloads: () -> Unit = {},
+    onOpenProfile: () -> Unit = {},
     isJamActive: Boolean = false,
     jamParticipantCount: Int = 0,
     bottomContentPadding: Dp,
@@ -104,6 +106,7 @@ fun HomeScreen(
     val offlineTracks by viewModel.offlineTracks.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val account by viewModel.accountState.collectAsStateWithLifecycle()
+    val localPhoto by viewModel.localProfilePhoto.collectAsStateWithLifecycle()
     val palette = LocalDynamicPalette.current
 
     val reelsState = uiState.reelsState
@@ -273,6 +276,15 @@ fun HomeScreen(
                                 modifier = Modifier.size(19.dp)
                             )
                         }
+
+                        UserProfileAvatar(
+                            localPhoto = localPhoto,
+                            remoteAvatarUrl = account.avatarUrl,
+                            displayName = account.displayName,
+                            accentColor = palette.tertiaryAccent,
+                            size = 38.dp,
+                            onClick = onOpenProfile
+                        )
                     }
                 }
             }

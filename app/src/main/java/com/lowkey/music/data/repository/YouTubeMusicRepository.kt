@@ -2,7 +2,9 @@ package com.lowkey.music.data.repository
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import com.lowkey.music.data.local.db.FavoriteArtistEntity
 import com.lowkey.music.data.local.db.LowKeyDao
 import com.lowkey.music.data.local.db.PlaylistEntity
@@ -29,8 +31,11 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
@@ -109,6 +114,68 @@ class YouTubeMusicRepository @Inject constructor(
         streamCache[cacheKey] = CachedStream(source, now + 4 * 60 * 60 * 1000L)
         source
     }
+
+    override suspend fun resolveDownloadStream(trackId: String): StreamSource? = withContext(Dispatchers.IO) {
+        val watchUrl = "https://music.youtube.com/watch?v=$trackId"
+        val streamInfo = runCatching {
+            StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
+        }.getOrNull() ?: return@withContext resolveStream(trackId)
+
+        val audioStreams = streamInfo.audioStreams.filter { !it.content.isNullOrBlank() }
+        if (audioStreams.isEmpty()) return@withContext null
+
+        // Prefer M4A / AAC for universal MediaStore Audio + Files app visibility & cover art embedding
+        val m4aStreams = audioStreams.filter {
+            it.format == MediaFormat.M4A || it.format?.mimeType?.contains("mp4", true) == true
+        }
+        val selected = (m4aStreams.ifEmpty { audioStreams })
+            .sortedByDescending { normalizeKbps(it) }
+            .firstOrNull() ?: return@withContext null
+
+        val isOpus = selected.format == MediaFormat.WEBMA_OPUS || selected.codec.orEmpty().contains("opus", true)
+        val bitrate = normalizeKbps(selected)
+        val codecLabel = if (isOpus) "OPUS ${bitrate}K" else "AAC ${bitrate}K"
+
+        StreamSource(
+            url = selected.content,
+            mimeType = selected.format?.mimeType ?: if (isOpus) "audio/webm" else "audio/mp4",
+            bitrateKbps = bitrate,
+            sampleRateHz = if (isOpus) 48_000 else 44_100,
+            codecLabel = codecLabel,
+            isHiRes = bitrate >= 250,
+            qualityTier = AudioQualityTier.MAXIMUM
+        )
+    }
+
+    fun observeIsOnline(): Flow<Boolean> = callbackFlow {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        fun checkConnected(): Boolean {
+            val net = cm?.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }
+        trySend(checkConnected())
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                trySend(checkConnected())
+            }
+            override fun onLost(network: Network) {
+                trySend(checkConnected())
+            }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                trySend(
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                )
+            }
+        }
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        runCatching { cm?.registerNetworkCallback(req, callback) }
+        awaitClose { runCatching { cm?.unregisterNetworkCallback(callback) } }
+    }.distinctUntilChanged()
 
     fun isCurrentlyOnWifi(): Boolean = isOnWifi()
 
@@ -341,7 +408,7 @@ class YouTubeMusicRepository @Inject constructor(
         }
 
     suspend fun addTrackToPlaylist(playlistId: String, track: Track) = withContext(Dispatchers.IO) {
-        lowKeyDao.upsertTrack(TrackEntity.fromDomain(track))
+        lowKeyDao.upsertTrackPreservingLocalState(TrackEntity.fromDomain(track))
         val pos = lowKeyDao.getNextPlaylistPosition(playlistId)
         lowKeyDao.upsertPlaylistTrack(PlaylistTrackCrossRef(playlistId, track.id, pos))
         lowKeyDao.refreshPlaylistCount(playlistId)
@@ -604,6 +671,8 @@ class YouTubeMusicRepository @Inject constructor(
                 isLiked = markLiked ?: (existing?.isLiked ?: t.isLiked),
                 isDownloaded = existing?.isDownloaded ?: t.isDownloaded,
                 localFilePath = existing?.localFilePath ?: t.localFilePath,
+                contentUri = existing?.contentUri ?: t.contentUri,
+                genre = existing?.genre ?: t.genre,
                 audioQualityBadge = existing?.audioQualityBadge ?: t.audioQualityBadge,
                 playCount = maxOf(existing?.playCount ?: 0, basePlayCount),
                 lastPlayedAt = lastPlayedAtFn?.invoke(idx) ?: (existing?.lastPlayedAt ?: 0L)

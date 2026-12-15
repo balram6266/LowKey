@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -46,6 +47,11 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
 
+data class ActiveDownloadItem(
+    val track: Track,
+    val progress: DownloadProgress
+)
+
 @Singleton
 class TrackDownloadManager @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -59,8 +65,23 @@ class TrackDownloadManager @Inject constructor(
     private val _downloads = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
     val downloads: StateFlow<Map<String, DownloadProgress>> = _downloads.asStateFlow()
 
-    private val _activeTrackTitles = MutableStateFlow<Map<String, String>>(emptyMap())
-    val activeTrackTitles: StateFlow<Map<String, String>> = _activeTrackTitles.asStateFlow()
+    private val _activeTracks = MutableStateFlow<Map<String, Track>>(emptyMap())
+
+    val activeTrackTitles: StateFlow<Map<String, String>> = _activeTracks
+        .map { map -> map.mapValues { it.value.title } }
+        .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
+    val activeDownloadItems: StateFlow<List<ActiveDownloadItem>> = combine(
+        _activeTracks,
+        _downloads
+    ) { tracksMap, progressMap ->
+        tracksMap.values.mapNotNull { track ->
+            val prog = progressMap[track.id] ?: return@mapNotNull null
+            if (prog.status == DownloadStatus.DOWNLOADING) {
+                ActiveDownloadItem(track = track, progress = prog)
+            } else null
+        }
+    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     val downloadedTrackIds: StateFlow<Set<String>> = lowKeyDao.observeDownloadedTracks()
         .map { list -> list.map { it.id }.toSet() }
@@ -103,17 +124,17 @@ class TrackDownloadManager @Inject constructor(
         val current = _downloads.value[track.id]
         if (current?.status == DownloadStatus.DOWNLOADING) return
 
-        _activeTrackTitles.update { it + (track.id to track.title) }
-        updateState(track.id, 0f, DownloadStatus.DOWNLOADING, 0L)
+        _activeTracks.update { it + (track.id to track) }
+        updateState(track.id, 0f, DownloadStatus.DOWNLOADING, 0L, 0L, 0L)
         TrackDownloadService.start(context)
 
         scope.launch {
             concurrentTrackSemaphore.withPermit {
                 val ok = runCatching { downloadInternal(track) }.getOrDefault(false)
                 if (!ok) {
-                    updateState(track.id, 0f, DownloadStatus.FAILED, 0L)
+                    updateState(track.id, 0f, DownloadStatus.FAILED, 0L, 0L, 0L)
                 }
-                _activeTrackTitles.update { it - track.id }
+                _activeTracks.update { it - track.id }
             }
         }
     }
@@ -198,9 +219,9 @@ class TrackDownloadManager @Inject constructor(
     )
 
     private suspend fun downloadInternal(track: Track): Boolean = withContext(Dispatchers.IO) {
-        // Resolve stream URL and fetch cover art concurrently
+        // Resolve M4A-preferred download stream and fetch cover art concurrently
         val (stream, coverBytesDeferred) = coroutineScope {
-            val s = async { runCatching { streamResolver.resolveStream(track.id) }.getOrNull() }
+            val s = async { runCatching { streamResolver.resolveDownloadStream(track.id) }.getOrNull() }
             val art = async { AudioMetadataTagger.fetchArtworkBytes(okHttpClient, track.artworkUrl) }
             s.await() to art
         }
@@ -266,30 +287,33 @@ class TrackDownloadManager @Inject constructor(
 
         if (savedResult != null && (!savedResult.contentUri.isNullOrBlank() || !savedResult.localFilePath.isNullOrBlank())) {
             val effectivePath = savedResult.localFilePath ?: savedResult.contentUri
-            val existing = lowKeyDao.getTrackById(track.id)
-            if (existing == null) {
-                lowKeyDao.upsertTrack(
-                    TrackEntity.fromDomain(
-                        track.copy(
-                            durationMs = savedResult.durationMs.takeIf { it > 0L } ?: track.durationMs,
-                            isDownloaded = true,
-                            localFilePath = effectivePath,
-                            contentUri = savedResult.contentUri,
-                            audioQualityBadge = stream.codecLabel
-                        )
+            lowKeyDao.upsertTrackPreservingLocalState(
+                TrackEntity.fromDomain(
+                    track.copy(
+                        durationMs = savedResult.durationMs.takeIf { it > 0L } ?: track.durationMs,
+                        isDownloaded = true,
+                        localFilePath = effectivePath,
+                        contentUri = savedResult.contentUri,
+                        audioQualityBadge = stream.codecLabel
                     )
                 )
-            } else {
-                lowKeyDao.setDownloaded(
-                    trackId = track.id,
-                    downloaded = true,
-                    localPath = effectivePath,
-                    contentUri = savedResult.contentUri,
-                    durationMs = savedResult.durationMs,
-                    genre = track.genre
-                )
-            }
-            updateState(track.id, 1f, DownloadStatus.COMPLETED, 0L)
+            )
+            lowKeyDao.setDownloaded(
+                trackId = track.id,
+                downloaded = true,
+                localPath = effectivePath,
+                contentUri = savedResult.contentUri,
+                durationMs = savedResult.durationMs,
+                genre = track.genre
+            )
+            updateState(
+                trackId = track.id,
+                progress = 1f,
+                status = DownloadStatus.COMPLETED,
+                speedBytesPerSec = 0L,
+                bytesDownloaded = savedResult.durationMs.let { stagedFile.length() },
+                totalBytes = stagedFile.length()
+            )
             true
         } else {
             false
@@ -482,7 +506,7 @@ class TrackDownloadManager @Inject constructor(
         val elapsedSec = ((now - startTimeMs).coerceAtLeast(100L)) / 1000.0
         val speedBps = (bytesNow / elapsedSec).toLong().coerceAtLeast(0L)
         val pct = (bytesNow.toFloat() / totalBytes.toFloat() * 0.94f).coerceIn(0f, 0.94f)
-        updateState(trackId, pct, DownloadStatus.DOWNLOADING, speedBps)
+        updateState(trackId, pct, DownloadStatus.DOWNLOADING, speedBps, bytesNow, totalBytes)
     }
 
     private fun saveToPublicMediaStore(
@@ -494,8 +518,8 @@ class TrackDownloadManager @Inject constructor(
     ): SavedAudioResult? {
         val resolver = context.contentResolver
         val uniqueName = "${System.currentTimeMillis() % 100000}_$fileName"
-        val relativePath = "${Environment.DIRECTORY_MUSIC}/$APP_FOLDER_NAME"
-        val values = ContentValues().apply {
+        val relativeMusicPath = "${Environment.DIRECTORY_MUSIC}/$APP_FOLDER_NAME"
+        val audioValues = ContentValues().apply {
             put(MediaStore.Audio.Media.DISPLAY_NAME, uniqueName)
             put(MediaStore.Audio.Media.TITLE, track.title)
             put(MediaStore.Audio.Media.ARTIST, track.artist)
@@ -508,13 +532,30 @@ class TrackDownloadManager @Inject constructor(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !track.genre.isNullOrBlank()) {
                 put(MediaStore.Audio.Media.GENRE, track.genre)
             }
-            put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath)
+            put(MediaStore.Audio.Media.RELATIVE_PATH, relativeMusicPath)
             put(MediaStore.Audio.Media.IS_PENDING, 1)
         }
 
-        val itemUri = runCatching {
-            resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
-        }.getOrNull() ?: return null
+        var itemUri = runCatching {
+            resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, audioValues)
+        }.getOrNull()
+        var savedInDownloadsCollection = false
+
+        // Fallback to MediaStore.Downloads if MediaStore.Audio rejects a container (e.g., WebM/Opus on some OEMs)
+        if (itemUri == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val dlValues = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, uniqueName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$APP_FOLDER_NAME")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            itemUri = runCatching {
+                resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, dlValues)
+            }.getOrNull()
+            savedInDownloadsCollection = itemUri != null
+        }
+
+        if (itemUri == null) return null
 
         val copied = runCatching {
             stagedFile.inputStream().buffered(IO_BUFFER_BYTES).use { input ->
@@ -532,19 +573,33 @@ class TrackDownloadManager @Inject constructor(
 
         runCatching {
             val readyValues = ContentValues().apply {
-                put(MediaStore.Audio.Media.IS_PENDING, 0)
+                put(
+                    if (savedInDownloadsCollection) MediaStore.Downloads.IS_PENDING
+                    else MediaStore.Audio.Media.IS_PENDING,
+                    0
+                )
             }
             resolver.update(itemUri, readyValues, null, null)
         }
 
+        val fallbackDir = if (savedInDownloadsCollection) {
+            Environment.DIRECTORY_DOWNLOADS
+        } else {
+            Environment.DIRECTORY_MUSIC
+        }
+
         val resolvedDataPath = runCatching {
-            resolver.query(itemUri, arrayOf(MediaStore.Audio.Media.DATA), null, null, null)?.use { c ->
+            resolver.query(itemUri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
                 if (c.moveToFirst()) c.getString(0) else null
             }
         }.getOrNull() ?: File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+            Environment.getExternalStoragePublicDirectory(fallbackDir),
             "$APP_FOLDER_NAME/$uniqueName"
         ).absolutePath
+
+        runCatching {
+            MediaScannerConnection.scanFile(context, arrayOf(resolvedDataPath), arrayOf(mimeType), null)
+        }
 
         return SavedAudioResult(
             contentUri = itemUri.toString(),
@@ -604,10 +659,21 @@ class TrackDownloadManager @Inject constructor(
         trackId: String,
         progress: Float,
         status: DownloadStatus,
-        speedBytesPerSec: Long = 0L
+        speedBytesPerSec: Long = 0L,
+        bytesDownloaded: Long = 0L,
+        totalBytes: Long = 0L
     ) {
         _downloads.update { current ->
-            current + (trackId to DownloadProgress(trackId, progress, status, speedBytesPerSec))
+            current + (
+                trackId to DownloadProgress(
+                    trackId = trackId,
+                    progress = progress,
+                    status = status,
+                    speedBytesPerSec = speedBytesPerSec,
+                    bytesDownloaded = bytesDownloaded,
+                    totalBytes = totalBytes
+                )
+            )
         }
     }
 

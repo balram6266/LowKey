@@ -32,10 +32,13 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
@@ -103,6 +106,7 @@ fun LibraryScreen(
     val likedTracks by viewModel.likedTracks.collectAsStateWithLifecycle()
     val downloadedTracks by viewModel.downloadedTracks.collectAsStateWithLifecycle()
     val offlineTracks by viewModel.offlineTracks.collectAsStateWithLifecycle()
+    val activeDownloadItems by viewModel.activeDownloadItems.collectAsStateWithLifecycle()
     val hasLocalAudioPermission by viewModel.hasLocalAudioPermission.collectAsStateWithLifecycle()
     val historyTracks by viewModel.historyTracks.collectAsStateWithLifecycle()
     val favoriteArtists by viewModel.favoriteArtists.collectAsStateWithLifecycle()
@@ -536,57 +540,183 @@ fun LibraryScreen(
 
                 LibraryTab.DOWNLOADS -> {
                     item(key = "downloads_storage_banner") {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 4.dp)
                                 .liquidGlass(shape = RoundedCornerShape(18.dp))
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Offline Music Library",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = LowKeyColors.InkPrimary
-                                )
-                                Text(
-                                    text = "${offlineTracks.size} offline (${downloadedTracks.size} downloaded) • ${TrackDownloadManager.formatBytes(usedStorageBytes)}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = LowKeyColors.InkSecondary
-                                )
-                            }
                             Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (downloadedTracks.isNotEmpty()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .liquidGlassPill(isSelected = true, accentColor = LowKeyColors.CrimsonGlow)
-                                            .tactileClickable { showDeleteAllDownloadsDialog = true }
-                                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                                    ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Downloads & Offline Music",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = LowKeyColors.InkPrimary
+                                    )
+                                    Text(
+                                        text = "${downloadedTracks.size} downloaded (${offlineTracks.size} total offline) • ${TrackDownloadManager.formatBytes(usedStorageBytes)}",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = LowKeyColors.InkSecondary
+                                    )
+                                    Text(
+                                        text = "Saved to Files → Music/LowKey",
+                                        style = LowKeyTextStyles.TabularBadge,
+                                        color = LowKeyColors.OpusTeal
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    if (downloadedTracks.isNotEmpty()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .liquidGlassPill(isSelected = true, accentColor = LowKeyColors.CrimsonGlow)
+                                                .tactileClickable { showDeleteAllDownloadsDialog = true }
+                                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                        ) {
+                                            Text(
+                                                text = "Clear All",
+                                                style = LowKeyTextStyles.TabularBadge,
+                                                color = LowKeyColors.CrimsonGlow
+                                            )
+                                        }
+                                    }
+                                    Column(horizontalAlignment = Alignment.End) {
                                         Text(
-                                            text = "Clear All",
-                                            style = LowKeyTextStyles.TabularBadge,
-                                            color = LowKeyColors.CrimsonGlow
+                                            text = TrackDownloadManager.formatBytes(availableStorageBytes),
+                                            style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
+                                            color = LowKeyColors.OpusTeal
+                                        )
+                                        Text(
+                                            text = "Free",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = LowKeyColors.InkTertiary
                                         )
                                     }
                                 }
-                                Column(horizontalAlignment = Alignment.End) {
+                            }
+
+                            if (offlineTracks.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .liquidGlassPill(isSelected = true, accentColor = palette.tertiaryAccent)
+                                            .tactileClickable { viewModel.playAllOffline(shuffled = false) }
+                                            .padding(vertical = 9.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = LowKeyColors.InkPrimary, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text("Play All", style = MaterialTheme.typography.labelLarge, color = LowKeyColors.InkPrimary)
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .liquidGlassPill()
+                                            .tactileClickable { viewModel.playAllOffline(shuffled = true) }
+                                            .padding(vertical = 9.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Rounded.Shuffle, contentDescription = null, tint = LowKeyColors.InkPrimary, modifier = Modifier.size(17.dp))
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text("Shuffle", style = MaterialTheme.typography.labelLarge, color = LowKeyColors.InkPrimary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (activeDownloadItems.isNotEmpty()) {
+                        item(key = "active_downloads_hdr") {
+                            Text(
+                                text = "Downloading (${activeDownloadItems.size})",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = LowKeyColors.OpusTeal,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+                            )
+                        }
+                        items(activeDownloadItems, key = { "active_${it.track.id}" }) { item ->
+                            val prog = item.progress
+                            val pct = (prog.progress * 100f).toInt().coerceIn(0, 100)
+                            val sizeReadout = if (prog.totalBytes > 0L) {
+                                "${TrackDownloadManager.formatBytes(prog.bytesDownloaded)} / ${TrackDownloadManager.formatBytes(prog.totalBytes)}"
+                            } else if (prog.bytesDownloaded > 0L) {
+                                TrackDownloadManager.formatBytes(prog.bytesDownloaded)
+                            } else {
+                                "Preparing…"
+                            }
+                            val speedReadout = if (prog.speedBytesPerSec > 0L) {
+                                val mbps = prog.speedBytesPerSec / (1024.0 * 1024.0)
+                                if (mbps >= 1.0) " • %.1f MB/s".format(mbps)
+                                else " • ${(prog.speedBytesPerSec / 1024L).coerceAtLeast(1L)} KB/s"
+                            } else ""
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                                    .liquidGlass(
+                                        shape = RoundedCornerShape(18.dp),
+                                        tintColor = LowKeyColors.OpusTeal,
+                                        tintAlpha = 0.14f
+                                    )
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    BespokeArtwork(
+                                        artworkUrl = item.track.artworkUrl,
+                                        contentDescription = item.track.title,
+                                        cornerRadius = 10.dp,
+                                        modifier = Modifier.size(46.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = item.track.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = LowKeyColors.InkPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${item.track.artist} • $sizeReadout$speedReadout",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = LowKeyColors.InkSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Text(
-                                        text = TrackDownloadManager.formatBytes(availableStorageBytes),
-                                        style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
+                                        text = "$pct%",
+                                        style = LowKeyTextStyles.TabularBadge,
                                         color = LowKeyColors.OpusTeal
                                     )
-                                    Text(
-                                        text = "Free",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = LowKeyColors.InkTertiary
-                                    )
                                 }
+                                LinearProgressIndicator(
+                                    progress = { prog.progress.coerceIn(0f, 1f) },
+                                    color = LowKeyColors.OpusTeal,
+                                    trackColor = LowKeyColors.ElevatedSlate,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(50))
+                                )
                             }
                         }
                     }
@@ -637,9 +767,17 @@ fun LibraryScreen(
                         }
                     }
 
-                    if (offlineTracks.isEmpty()) {
+                    if (offlineTracks.isEmpty() && activeDownloadItems.isEmpty()) {
                         item { EmptyLibraryNote("Tap Download on any track or scan device music to listen offline with zero internet.") }
-                    } else {
+                    } else if (offlineTracks.isNotEmpty()) {
+                        item(key = "downloaded_songs_hdr") {
+                            Text(
+                                text = "Downloaded & Offline Songs (${offlineTracks.size})",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = LowKeyColors.InkPrimary,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+                            )
+                        }
                         items(offlineTracks, key = { it.id }) { track ->
                             val isLocalScanned = track.id.startsWith("local_ms_")
                             TrackRowItem(

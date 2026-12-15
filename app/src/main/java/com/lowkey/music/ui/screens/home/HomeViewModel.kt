@@ -3,6 +3,8 @@ package com.lowkey.music.ui.screens.home
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lowkey.music.data.local.prefs.UserPreferencesRepository
+import com.lowkey.music.data.repository.ActiveDownloadItem
+import com.lowkey.music.data.repository.LocalAudioScanner
 import com.lowkey.music.data.repository.TrackDownloadManager
 import com.lowkey.music.data.repository.YouTubeMusicRepository
 import com.lowkey.music.domain.model.DownloadProgress
@@ -53,6 +55,7 @@ class HomeViewModel @Inject constructor(
     private val repository: YouTubeMusicRepository,
     private val playerController: PlayerController,
     private val downloadManager: TrackDownloadManager,
+    private val localAudioScanner: LocalAudioScanner,
     preferencesRepository: UserPreferencesRepository
 ) : ViewModel() {
 
@@ -61,13 +64,48 @@ class HomeViewModel @Inject constructor(
 
     val playbackState: StateFlow<PlaybackState> = playerController.state
     val downloadsState: StateFlow<Map<String, DownloadProgress>> = downloadManager.downloads
+    val activeDownloadItems: StateFlow<List<ActiveDownloadItem>> = downloadManager.activeDownloadItems
     val downloadedTrackIds: StateFlow<Set<String>> = downloadManager.downloadedTrackIds
+    val downloadedTracks: StateFlow<List<Track>> = repository.downloadedTracks
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val isOnline: StateFlow<Boolean> = repository.observeIsOnline()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
     val accountState: StateFlow<YtMusicAccount> = preferencesRepository.ytMusicAccount
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), YtMusicAccount())
+
+    private val _scannedLocalTracks = MutableStateFlow<List<Track>>(emptyList())
+    val offlineTracks: StateFlow<List<Track>> = kotlinx.coroutines.flow.combine(
+        downloadedTracks,
+        _scannedLocalTracks
+    ) { downloaded, scanned ->
+        localAudioScanner.mergeOfflineTracks(downloaded, scanned)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     init {
         refresh(forceRefresh = false)
         observeCurrentlyPlayingForRecommendations()
+        observeConnectivityForAutoRefresh()
+        if (localAudioScanner.hasReadAudioPermission()) {
+            viewModelScope.launch {
+                _scannedLocalTracks.value = localAudioScanner.scanDeviceAudio()
+            }
+        }
+    }
+
+    private fun observeConnectivityForAutoRefresh() {
+        viewModelScope.launch {
+            isOnline.collect { online ->
+                if (online && _uiState.value.sections.isEmpty() && !_uiState.value.isLoading) {
+                    refresh(forceRefresh = false)
+                }
+            }
+        }
+    }
+
+    fun playAllOffline(shuffled: Boolean = false) {
+        val list = offlineTracks.value
+        if (list.isEmpty()) return
+        playerController.playQueue(if (shuffled) list.shuffled() else list, 0)
     }
 
     private fun observeCurrentlyPlayingForRecommendations() {

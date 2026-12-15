@@ -416,45 +416,69 @@ fun TrackRowItem(
         if (onDownloadClick != null) {
             val isDownloading = downloadProgress?.status == DownloadStatus.DOWNLOADING
             val isDone = isDownloaded || track.isDownloaded || downloadProgress?.status == DownloadStatus.COMPLETED
-            IconButton(
-                onClick = onDownloadClick,
-                modifier = Modifier.size(34.dp)
-            ) {
-                when {
-                    isDownloading -> {
-                        CircularProgressIndicator(
-                            progress = { downloadProgress?.progress ?: 0f },
-                            modifier = Modifier.size(17.dp),
-                            strokeWidth = 2.dp,
-                            color = LowKeyColors.OpusTeal
-                        )
-                    }
-                    isDone && showDeleteWhenDownloaded -> {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "Delete downloaded song",
-                            tint = LowKeyColors.CrimsonGlow,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    isDone -> {
-                        Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = "Downloaded (tap to delete)",
-                            tint = LowKeyColors.OpusTeal,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    else -> {
-                        Icon(
-                            imageVector = Icons.Rounded.Download,
-                            contentDescription = "Download track",
-                            tint = LowKeyColors.InkSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
+            if (isDownloading) {
+                val pct = ((downloadProgress?.progress ?: 0f) * 100f).toInt().coerceIn(0, 100)
+                Row(
+                    modifier = Modifier
+                        .tactileClickable(onClick = onDownloadClick)
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    CircularProgressIndicator(
+                        progress = { downloadProgress?.progress ?: 0f },
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = LowKeyColors.OpusTeal
+                    )
+                    Text(
+                        text = "$pct%",
+                        style = LowKeyTextStyles.TabularBadge,
+                        color = LowKeyColors.OpusTeal
+                    )
+                }
+            } else {
+                IconButton(
+                    onClick = onDownloadClick,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    when {
+                        isDone && showDeleteWhenDownloaded -> {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "Delete downloaded song",
+                                tint = LowKeyColors.CrimsonGlow,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        isDone -> {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = "Downloaded",
+                                tint = LowKeyColors.OpusTeal,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        else -> {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = "Download track",
+                                tint = LowKeyColors.InkSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
             }
+        } else if (isDownloaded || track.isDownloaded || downloadProgress?.status == DownloadStatus.COMPLETED) {
+            Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = "Downloaded",
+                tint = LowKeyColors.OpusTeal,
+                modifier = Modifier
+                    .padding(horizontal = 6.dp)
+                    .size(16.dp)
+            )
         }
 
         if (onMoreClick != null) {

@@ -28,6 +28,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -89,6 +91,7 @@ fun HomeScreen(
     onOpenArtist: (ArtistTarget) -> Unit,
     onOpenJam: () -> Unit,
     onOpenAiPlaylist: () -> Unit,
+    onOpenDownloads: () -> Unit = {},
     isJamActive: Boolean = false,
     jamParticipantCount: Int = 0,
     bottomContentPadding: Dp,
@@ -98,6 +101,8 @@ fun HomeScreen(
     val playback by viewModel.playbackState.collectAsStateWithLifecycle()
     val downloads by viewModel.downloadsState.collectAsStateWithLifecycle()
     val downloadedIds by viewModel.downloadedTrackIds.collectAsStateWithLifecycle()
+    val offlineTracks by viewModel.offlineTracks.collectAsStateWithLifecycle()
+    val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val account by viewModel.accountState.collectAsStateWithLifecycle()
     val palette = LocalDynamicPalette.current
 
@@ -485,7 +490,122 @@ fun HomeScreen(
             }
         }
 
-        if (uiState.isLoading && uiState.sections.isEmpty()) {
+        if (!isOnline || (uiState.sections.isEmpty() && offlineTracks.isNotEmpty())) {
+            item(key = "offline_mode_banner") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .liquidGlass(
+                            shape = RoundedCornerShape(22.dp),
+                            tintColor = LowKeyColors.OpusTeal,
+                            tintAlpha = 0.18f
+                        )
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = if (!isOnline) Icons.Rounded.CloudOff else Icons.Rounded.DownloadDone,
+                                contentDescription = null,
+                                tint = LowKeyColors.OpusTeal,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = if (!isOnline) "Offline Mode • Ready to Play" else "Downloaded Music",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = LowKeyColors.InkPrimary
+                                )
+                                Text(
+                                    text = if (offlineTracks.isEmpty()) {
+                                        "No downloaded songs yet — connect to download tracks"
+                                    } else {
+                                        "${offlineTracks.size} offline songs ready with full EQ & DSP"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = LowKeyColors.InkSecondary
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .liquidGlassPill(isSelected = true, accentColor = LowKeyColors.OpusTeal)
+                                .tactileClickable(onClick = onOpenDownloads)
+                                .padding(horizontal = 11.dp, vertical = 6.dp)
+                        ) {
+                            Text("DOWNLOADS", style = LowKeyTextStyles.TabularBadge, color = LowKeyColors.InkPrimary)
+                        }
+                    }
+
+                    if (offlineTracks.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .liquidGlassPill(isSelected = true, accentColor = palette.tertiaryAccent)
+                                    .tactileClickable { viewModel.playAllOffline(shuffled = false) }
+                                    .padding(vertical = 10.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = LowKeyColors.InkPrimary, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Play Downloads", style = MaterialTheme.typography.labelLarge, color = LowKeyColors.InkPrimary)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .liquidGlassPill()
+                                    .tactileClickable { viewModel.playAllOffline(shuffled = true) }
+                                    .padding(vertical = 10.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Rounded.Shuffle, contentDescription = null, tint = LowKeyColors.InkPrimary, modifier = Modifier.size(17.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Shuffle", style = MaterialTheme.typography.labelLarge, color = LowKeyColors.InkPrimary)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!isOnline && offlineTracks.isNotEmpty()) {
+                items(offlineTracks, key = { "home_offline_${it.id}" }) { track ->
+                    val isLocalScanned = track.id.startsWith("local_ms_")
+                    TrackRowItem(
+                        track = track,
+                        isCurrent = track.id == playback.currentTrack?.id,
+                        isPlaying = playback.isPlaying,
+                        onClick = { viewModel.playTrack(track, offlineTracks) },
+                        downloadProgress = downloads[track.id],
+                        isDownloaded = true,
+                        showDeleteWhenDownloaded = !isLocalScanned,
+                        onDownloadClick = if (isLocalScanned) null else ({ viewModel.deleteDownload(track.id) }),
+                        onArtistClick = { t ->
+                            onOpenArtist(ArtistTarget(t.artistId, t.artist, t.artworkUrl))
+                        },
+                        onMoreClick = { onAddToPlaylist(track) },
+                        modifier = Modifier.padding(horizontal = 8.dp)
+                    )
+                }
+            }
+        }
+
+        if (uiState.isLoading && uiState.sections.isEmpty() && isOnline) {
             item(key = "loading") {
                 Box(
                     modifier = Modifier
@@ -500,25 +620,27 @@ fun HomeScreen(
                 }
             }
         } else if (uiState.sections.isEmpty()) {
-            item(key = "empty") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp)
-                        .liquidGlass(shape = RoundedCornerShape(24.dp))
-                        .padding(24.dp)
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            text = "Feed unavailable",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = LowKeyColors.InkPrimary
-                        )
-                        Text(
-                            text = uiState.errorMessage ?: "Connect to network or pull down to refresh.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = LowKeyColors.InkSecondary
-                        )
+            if (isOnline) {
+                item(key = "empty") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp)
+                            .liquidGlass(shape = RoundedCornerShape(24.dp))
+                            .padding(24.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = "Feed unavailable",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = LowKeyColors.InkPrimary
+                            )
+                            Text(
+                                text = uiState.errorMessage ?: "Connect to network or pull down to refresh.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = LowKeyColors.InkSecondary
+                            )
+                        }
                     }
                 }
             }

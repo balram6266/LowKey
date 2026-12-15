@@ -108,7 +108,40 @@ class LowKeyPlaybackService : MediaSessionService() {
             baseUpstream
         }
 
-        val resolvingFactory: DataSource.Factory = ResolvingDataSource.Factory(mediaUpstream) { dataSpec ->
+        val directOrCachedFactory = DataSource.Factory {
+            val localDs = baseUpstream.createDataSource()
+            val cachedDs = mediaUpstream.createDataSource()
+            object : DataSource {
+                private var active: DataSource? = null
+                override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {
+                    localDs.addTransferListener(transferListener)
+                    cachedDs.addTransferListener(transferListener)
+                }
+
+                override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+                    val scheme = dataSpec.uri.scheme.orEmpty()
+                    val target = if (scheme == "content" || scheme == "file") localDs else cachedDs
+                    active = target
+                    return target.open(dataSpec)
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    return active?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+                }
+
+                override fun getUri(): Uri? = active?.uri
+
+                override fun getResponseHeaders(): Map<String, List<String>> =
+                    active?.responseHeaders ?: emptyMap()
+
+                override fun close() {
+                    active?.close()
+                    active = null
+                }
+            }
+        }
+
+        val resolvingFactory: DataSource.Factory = ResolvingDataSource.Factory(directOrCachedFactory) { dataSpec ->
             val uri = dataSpec.uri
             if (uri.scheme == SCHEME_LOWKEY && uri.host == HOST_TRACK) {
                 val trackId = uri.lastPathSegment.orEmpty()

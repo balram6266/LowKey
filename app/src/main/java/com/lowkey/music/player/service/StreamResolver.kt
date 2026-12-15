@@ -12,6 +12,7 @@ import javax.inject.Singleton
 
 interface StreamResolver {
     suspend fun resolveStream(trackId: String): StreamSource?
+    suspend fun resolveDownloadStream(trackId: String): StreamSource? = resolveStream(trackId)
 }
 
 interface RadioProvider {

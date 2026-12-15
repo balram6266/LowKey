@@ -339,7 +339,7 @@ class PlayerController @Inject constructor(
 
                         if (fresh.isNotEmpty()) {
                             launch(Dispatchers.IO) {
-                                lowKeyDao.upsertTracks(fresh.map { TrackEntity.fromDomain(it) })
+                                lowKeyDao.upsertTracksPreservingLocalState(fresh.map { TrackEntity.fromDomain(it) })
                             }
                             mc.addMediaItems(fresh.map { it.toMediaItem() })
                         }
@@ -368,7 +368,7 @@ class PlayerController @Inject constructor(
             ?: startIndex.coerceIn(0, deduped.lastIndex)
 
         scope.launch(Dispatchers.IO) {
-            lowKeyDao.upsertTracks(deduped.map { TrackEntity.fromDomain(it) })
+            lowKeyDao.upsertTracksPreservingLocalState(deduped.map { TrackEntity.fromDomain(it) })
         }
         val mc = controller ?: return
         val mediaItems = deduped.map { it.toMediaItem() }

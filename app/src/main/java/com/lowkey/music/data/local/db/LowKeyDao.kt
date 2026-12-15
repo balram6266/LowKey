@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -29,6 +30,60 @@ interface LowKeyDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertTracks(tracks: List<TrackEntity>)
+
+    @Transaction
+    suspend fun upsertTrackPreservingLocalState(track: TrackEntity) {
+        val existing = getTrackById(track.id)
+        if (existing == null) {
+            upsertTrack(track)
+        } else {
+            upsertTrack(
+                track.copy(
+                    artistId = track.artistId ?: existing.artistId,
+                    album = track.album ?: existing.album,
+                    albumId = track.albumId ?: existing.albumId,
+                    durationMs = if (track.durationMs > 0L) track.durationMs else existing.durationMs,
+                    artworkUrl = track.artworkUrl ?: existing.artworkUrl,
+                    isLiked = existing.isLiked || track.isLiked,
+                    isDownloaded = existing.isDownloaded || track.isDownloaded,
+                    localFilePath = existing.localFilePath ?: track.localFilePath,
+                    contentUri = existing.contentUri ?: track.contentUri,
+                    genre = track.genre ?: existing.genre,
+                    audioQualityBadge = if (existing.isDownloaded) existing.audioQualityBadge else track.audioQualityBadge,
+                    playCount = maxOf(existing.playCount, track.playCount),
+                    lastPlayedAt = maxOf(existing.lastPlayedAt, track.lastPlayedAt)
+                )
+            )
+        }
+    }
+
+    @Transaction
+    suspend fun upsertTracksPreservingLocalState(tracks: List<TrackEntity>) {
+        if (tracks.isEmpty()) return
+        val merged = tracks.map { track ->
+            val existing = getTrackById(track.id)
+            if (existing == null) {
+                track
+            } else {
+                track.copy(
+                    artistId = track.artistId ?: existing.artistId,
+                    album = track.album ?: existing.album,
+                    albumId = track.albumId ?: existing.albumId,
+                    durationMs = if (track.durationMs > 0L) track.durationMs else existing.durationMs,
+                    artworkUrl = track.artworkUrl ?: existing.artworkUrl,
+                    isLiked = existing.isLiked || track.isLiked,
+                    isDownloaded = existing.isDownloaded || track.isDownloaded,
+                    localFilePath = existing.localFilePath ?: track.localFilePath,
+                    contentUri = existing.contentUri ?: track.contentUri,
+                    genre = track.genre ?: existing.genre,
+                    audioQualityBadge = if (existing.isDownloaded) existing.audioQualityBadge else track.audioQualityBadge,
+                    playCount = maxOf(existing.playCount, track.playCount),
+                    lastPlayedAt = maxOf(existing.lastPlayedAt, track.lastPlayedAt)
+                )
+            }
+        }
+        upsertTracks(merged)
+    }
 
     @Query("UPDATE tracks SET isLiked = :liked, updatedAt = :timestamp WHERE id = :trackId")
     suspend fun setLiked(trackId: String, liked: Boolean, timestamp: Long = System.currentTimeMillis())

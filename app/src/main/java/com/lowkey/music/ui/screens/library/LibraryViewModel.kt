@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lowkey.music.data.local.prefs.AudioSettings
 import com.lowkey.music.data.local.prefs.UserPreferencesRepository
+import com.lowkey.music.data.repository.ActiveDownloadItem
 import com.lowkey.music.data.repository.LocalAudioScanner
 import com.lowkey.music.data.repository.TrackDownloadManager
 import com.lowkey.music.data.repository.YouTubeMusicRepository
@@ -29,7 +30,7 @@ enum class LibraryTab(val label: String) {
     PLAYLISTS("Playlists"),
     LIKED("Liked Songs"),
     ARTISTS("Artists"),
-    DOWNLOADS("Offline")
+    DOWNLOADS("Downloads")
 }
 
 @HiltViewModel
@@ -43,6 +44,7 @@ class LibraryViewModel @Inject constructor(
 
     val playbackState: StateFlow<PlaybackState> = playerController.state
     val downloadsState: StateFlow<Map<String, DownloadProgress>> = downloadManager.downloads
+    val activeDownloadItems: StateFlow<List<ActiveDownloadItem>> = downloadManager.activeDownloadItems
     val downloadedTrackIds: StateFlow<Set<String>> = downloadManager.downloadedTrackIds
 
     val account: StateFlow<YtMusicAccount> = preferencesRepository.ytMusicAccount
@@ -144,6 +146,12 @@ class LibraryViewModel @Inject constructor(
 
     fun playTrack(track: Track, queue: List<Track>) {
         playerController.playTrack(track, queue)
+    }
+
+    fun playAllOffline(shuffled: Boolean = false) {
+        val list = offlineTracks.value
+        if (list.isEmpty()) return
+        playerController.playQueue(if (shuffled) list.shuffled() else list, 0)
     }
 
     fun playPlaylist(playlistId: String) {

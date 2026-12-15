@@ -67,6 +67,7 @@ import com.lowkey.music.ui.screens.home.HomeViewModel
 import com.lowkey.music.ui.screens.jam.JamSheet
 import com.lowkey.music.ui.screens.jam.JamViewModel
 import com.lowkey.music.ui.screens.library.LibraryScreen
+import com.lowkey.music.ui.screens.library.LibraryTab
 import com.lowkey.music.ui.screens.library.LibraryViewModel
 import com.lowkey.music.ui.screens.player.EqualizerSheet
 import com.lowkey.music.ui.screens.player.LiquidGlassMiniPlayer
@@ -341,6 +342,10 @@ private fun LowKeyRootApp(
                                     onOpenArtist = openArtistProfile,
                                     onOpenJam = { showJamSheet = true },
                                     onOpenAiPlaylist = { showAiPlaylistSheet = true },
+                                    onOpenDownloads = {
+                                        libraryViewModel.selectTab(LibraryTab.DOWNLOADS)
+                                        navigateToRoute(LowKeyRoute.LIBRARY)
+                                    },
                                     isJamActive = jamState.role != JamRole.NONE,
                                     jamParticipantCount = jamState.participants.size,
                                     bottomContentPadding = bottomPadding,

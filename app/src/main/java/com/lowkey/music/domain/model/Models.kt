@@ -154,7 +154,8 @@ enum class DownloadStatus {
 data class DownloadProgress(
     val trackId: String,
     val progress: Float = 0f,
-    val status: DownloadStatus = DownloadStatus.IDLE
+    val status: DownloadStatus = DownloadStatus.IDLE,
+    val speedBytesPerSec: Long = 0L
 )
 
 enum class EqualizerPreset(

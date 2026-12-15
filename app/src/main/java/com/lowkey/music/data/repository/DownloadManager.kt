@@ -21,6 +21,9 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -31,10 +34,14 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.RandomAccessFile
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
@@ -47,9 +54,13 @@ class TrackDownloadManager @Inject constructor(
     private val okHttpClient: OkHttpClient
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val concurrentTrackSemaphore = Semaphore(3)
 
     private val _downloads = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
     val downloads: StateFlow<Map<String, DownloadProgress>> = _downloads.asStateFlow()
+
+    private val _activeTrackTitles = MutableStateFlow<Map<String, String>>(emptyMap())
+    val activeTrackTitles: StateFlow<Map<String, String>> = _activeTrackTitles.asStateFlow()
 
     val downloadedTrackIds: StateFlow<Set<String>> = lowKeyDao.observeDownloadedTracks()
         .map { list -> list.map { it.id }.toSet() }
@@ -92,11 +103,17 @@ class TrackDownloadManager @Inject constructor(
         val current = _downloads.value[track.id]
         if (current?.status == DownloadStatus.DOWNLOADING) return
 
-        updateState(track.id, 0f, DownloadStatus.DOWNLOADING)
+        _activeTrackTitles.update { it + (track.id to track.title) }
+        updateState(track.id, 0f, DownloadStatus.DOWNLOADING, 0L)
+        TrackDownloadService.start(context)
+
         scope.launch {
-            val ok = runCatching { downloadInternal(track) }.getOrDefault(false)
-            if (!ok) {
-                updateState(track.id, 0f, DownloadStatus.FAILED)
+            concurrentTrackSemaphore.withPermit {
+                val ok = runCatching { downloadInternal(track) }.getOrDefault(false)
+                if (!ok) {
+                    updateState(track.id, 0f, DownloadStatus.FAILED, 0L)
+                }
+                _activeTrackTitles.update { it - track.id }
             }
         }
     }
@@ -114,7 +131,6 @@ class TrackDownloadManager @Inject constructor(
             existing?.localFilePath?.let { path ->
                 if (path != existing.contentUri) deletePhysicalFile(path)
             }
-            // Clean up any fallback files stored by ID
             listOf("webm", "m4a").forEach { ext ->
                 File(File(context.filesDir, "downloads"), "$trackId.$ext").takeIf { it.exists() }?.delete()
             }
@@ -182,24 +198,30 @@ class TrackDownloadManager @Inject constructor(
     )
 
     private suspend fun downloadInternal(track: Track): Boolean = withContext(Dispatchers.IO) {
-        val stream = runCatching { streamResolver.resolveStream(track.id) }.getOrNull() ?: return@withContext false
+        // Resolve stream URL and fetch cover art concurrently
+        val (stream, coverBytesDeferred) = coroutineScope {
+            val s = async { runCatching { streamResolver.resolveStream(track.id) }.getOrNull() }
+            val art = async { AudioMetadataTagger.fetchArtworkBytes(okHttpClient, track.artworkUrl) }
+            s.await() to art
+        }
+
+        if (stream == null) {
+            coverBytesDeferred.cancel()
+            return@withContext false
+        }
+
         val isWebm = stream.mimeType.contains("webm", true)
         val ext = if (isWebm) "webm" else "m4a"
         val mime = if (isWebm) "audio/webm" else "audio/mp4"
         val safeTitle = track.title.replace(Regex("""[^A-Za-z0-9._ -]"""), "_").trim().ifBlank { "track" }.take(40)
         val fileName = "${safeTitle}_${track.id}.$ext"
 
-        val request = Request.Builder()
-            .url(stream.url)
-            .addHeader("User-Agent", "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14)")
-            .build()
-
-        // 1. Download to cache staging file first so we can probe duration and embed metadata + cover art cleanly
         val stagingDir = File(context.cacheDir, "dl_staging").apply { mkdirs() }
         val stagedFile = File(stagingDir, "${track.id}_${System.currentTimeMillis()}.$ext")
 
-        val downloadedOk = downloadStreamToFile(track.id, request, stagedFile)
+        val downloadedOk = downloadAcceleratedToFile(track.id, stream.url, stagedFile)
         if (!downloadedOk || !stagedFile.exists() || stagedFile.length() <= 0L) {
+            coverBytesDeferred.cancel()
             runCatching { stagedFile.delete() }
             return@withContext false
         }
@@ -208,7 +230,7 @@ class TrackDownloadManager @Inject constructor(
             ?: AudioMetadataTagger.probeDurationMs(stagedFile)
 
         if (!isWebm) {
-            val coverBytes = AudioMetadataTagger.fetchArtworkBytes(okHttpClient, track.artworkUrl)
+            val coverBytes = coverBytesDeferred.await()
             AudioMetadataTagger.embedMp4Metadata(
                 file = stagedFile,
                 title = track.title,
@@ -217,6 +239,8 @@ class TrackDownloadManager @Inject constructor(
                 genre = track.genre,
                 coverArtBytes = coverBytes
             )
+        } else {
+            coverBytesDeferred.cancel()
         }
 
         val savedResult: SavedAudioResult? = try {
@@ -265,32 +289,175 @@ class TrackDownloadManager @Inject constructor(
                     genre = track.genre
                 )
             }
-            updateState(track.id, 1f, DownloadStatus.COMPLETED)
+            updateState(track.id, 1f, DownloadStatus.COMPLETED, 0L)
             true
         } else {
             false
         }
     }
 
-    private fun downloadStreamToFile(trackId: String, request: Request, targetFile: File): Boolean {
+    /**
+     * Multi-connection HTTP Range downloader that bypasses single-stream CDN throttling on 5G/Wi-Fi.
+     * Falls back cleanly to single-stream buffered download when range requests are unsupported or file is small.
+     */
+    private suspend fun downloadAcceleratedToFile(
+        trackId: String,
+        url: String,
+        targetFile: File
+    ): Boolean = coroutineScope {
+        val totalSize = probeContentLength(url)
+        if (totalSize > MIN_SEGMENTED_BYTES) {
+            val segments = buildSegments(totalSize, PARALLEL_SEGMENTS)
+            val preAllocated = runCatching {
+                RandomAccessFile(targetFile, "rw").use { it.setLength(totalSize) }
+                true
+            }.getOrDefault(false)
+
+            if (preAllocated) {
+                val downloadedBytes = AtomicLong(0L)
+                val startTimeMs = System.currentTimeMillis()
+                val lastUiUpdateMs = AtomicLong(0L)
+
+                val allOk = segments.map { (start, end) ->
+                    async(Dispatchers.IO) {
+                        downloadRangeSegment(
+                            trackId = trackId,
+                            url = url,
+                            targetFile = targetFile,
+                            rangeStart = start,
+                            rangeEnd = end,
+                            totalSize = totalSize,
+                            downloadedCounter = downloadedBytes,
+                            startTimeMs = startTimeMs,
+                            lastUiUpdateMs = lastUiUpdateMs
+                        )
+                    }
+                }.awaitAll().all { it }
+
+                if (allOk && targetFile.length() == totalSize) {
+                    return@coroutineScope true
+                }
+                // Clean partial file before single-stream fallback
+                runCatching { targetFile.delete() }
+            }
+        }
+
+        downloadSingleStreamToFile(trackId, url, targetFile)
+    }
+
+    private fun probeContentLength(url: String): Long {
+        // Check YouTube clen query parameter first (0 extra network round-trips)
+        runCatching {
+            Uri.parse(url).getQueryParameter("clen")?.toLongOrNull()?.takeIf { it > 0L }?.let { return it }
+        }
+        // Lightweight 1-byte Range probe to confirm 206 Partial Content support & exact total bytes
         return runCatching {
+            val probeReq = Request.Builder()
+                .url(url)
+                .addHeader("User-Agent", YOUTUBE_USER_AGENT)
+                .addHeader("Range", "bytes=0-0")
+                .build()
+            okHttpClient.newCall(probeReq).execute().use { resp ->
+                if (resp.code == 206) {
+                    val cr = resp.header("Content-Range").orEmpty()
+                    val total = cr.substringAfter("/", "").trim().toLongOrNull()
+                    if (total != null && total > 0L) return@use total
+                }
+                val cl = resp.header("Content-Length")?.toLongOrNull() ?: 0L
+                if (resp.code == 206) cl else 0L
+            }
+        }.getOrDefault(0L)
+    }
+
+    private fun buildSegments(totalBytes: Long, count: Int): List<Pair<Long, Long>> {
+        val segmentCount = count.coerceIn(1, 6)
+        val chunkSize = totalBytes / segmentCount
+        return (0 until segmentCount).map { idx ->
+            val start = idx * chunkSize
+            val end = if (idx == segmentCount - 1) totalBytes - 1L else ((idx + 1) * chunkSize - 1L)
+            start to end
+        }
+    }
+
+    private fun downloadRangeSegment(
+        trackId: String,
+        url: String,
+        targetFile: File,
+        rangeStart: Long,
+        rangeEnd: Long,
+        totalSize: Long,
+        downloadedCounter: AtomicLong,
+        startTimeMs: Long,
+        lastUiUpdateMs: AtomicLong
+    ): Boolean {
+        return runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .addHeader("User-Agent", YOUTUBE_USER_AGENT)
+                .addHeader("Range", "bytes=$rangeStart-$rangeEnd")
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (resp.code != 206 && resp.code != 200) return@use false
+                val body = resp.body ?: return@use false
+                val expectedBytes = rangeEnd - rangeStart + 1L
+                var written = 0L
+                val buffer = ByteArray(IO_BUFFER_BYTES)
+
+                RandomAccessFile(targetFile, "rw").use { raf ->
+                    raf.seek(rangeStart)
+                    body.byteStream().use { input ->
+                        while (written < expectedBytes) {
+                            val toRead = minOf(buffer.size.toLong(), expectedBytes - written).toInt()
+                            val read = input.read(buffer, 0, toRead)
+                            if (read == -1) break
+                            raf.write(buffer, 0, read)
+                            written += read
+                            val totalNow = downloadedCounter.addAndGet(read.toLong())
+                            maybeEmitProgress(
+                                trackId = trackId,
+                                bytesNow = totalNow,
+                                totalBytes = totalSize,
+                                startTimeMs = startTimeMs,
+                                lastUiUpdateMs = lastUiUpdateMs
+                            )
+                        }
+                    }
+                }
+                written == expectedBytes
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun downloadSingleStreamToFile(trackId: String, url: String, targetFile: File): Boolean {
+        val startTimeMs = System.currentTimeMillis()
+        val lastUiUpdateMs = AtomicLong(0L)
+        return runCatching {
+            val request = Request.Builder()
+                .url(url)
+                .addHeader("User-Agent", YOUTUBE_USER_AGENT)
+                .build()
             okHttpClient.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) return@use false
                 val body = resp.body ?: return@use false
                 val totalBytes = body.contentLength()
                 var bytesCopied = 0L
-                val buffer = ByteArray(16 * 1024)
+                val buffer = ByteArray(IO_BUFFER_BYTES)
 
                 body.byteStream().use { input ->
-                    targetFile.outputStream().use { output ->
+                    targetFile.outputStream().buffered(IO_BUFFER_BYTES).use { output ->
                         while (true) {
                             val read = input.read(buffer)
                             if (read == -1) break
                             output.write(buffer, 0, read)
                             bytesCopied += read
                             if (totalBytes > 0L) {
-                                // Reserve final 5% for metadata embedding & MediaStore commit
-                                updateState(trackId, (bytesCopied.toFloat() / totalBytes * 0.94f).coerceIn(0f, 0.94f), DownloadStatus.DOWNLOADING)
+                                maybeEmitProgress(
+                                    trackId = trackId,
+                                    bytesNow = bytesCopied,
+                                    totalBytes = totalBytes,
+                                    startTimeMs = startTimeMs,
+                                    lastUiUpdateMs = lastUiUpdateMs
+                                )
                             }
                         }
                     }
@@ -298,6 +465,24 @@ class TrackDownloadManager @Inject constructor(
                 bytesCopied > 0L
             }
         }.getOrDefault(false)
+    }
+
+    private fun maybeEmitProgress(
+        trackId: String,
+        bytesNow: Long,
+        totalBytes: Long,
+        startTimeMs: Long,
+        lastUiUpdateMs: AtomicLong
+    ) {
+        val now = System.currentTimeMillis()
+        val prev = lastUiUpdateMs.get()
+        if (bytesNow < totalBytes && now - prev < 110L) return
+        if (!lastUiUpdateMs.compareAndSet(prev, now)) return
+
+        val elapsedSec = ((now - startTimeMs).coerceAtLeast(100L)) / 1000.0
+        val speedBps = (bytesNow / elapsedSec).toLong().coerceAtLeast(0L)
+        val pct = (bytesNow.toFloat() / totalBytes.toFloat() * 0.94f).coerceIn(0f, 0.94f)
+        updateState(trackId, pct, DownloadStatus.DOWNLOADING, speedBps)
     }
 
     private fun saveToPublicMediaStore(
@@ -332,9 +517,9 @@ class TrackDownloadManager @Inject constructor(
         }.getOrNull() ?: return null
 
         val copied = runCatching {
-            stagedFile.inputStream().use { input ->
-                resolver.openOutputStream(itemUri)?.use { output ->
-                    input.copyTo(output, bufferSize = 16 * 1024)
+            stagedFile.inputStream().buffered(IO_BUFFER_BYTES).use { input ->
+                resolver.openOutputStream(itemUri)?.buffered(IO_BUFFER_BYTES)?.use { output ->
+                    input.copyTo(output, bufferSize = IO_BUFFER_BYTES)
                 } ?: return@use false
             }
             true
@@ -415,14 +600,24 @@ class TrackDownloadManager @Inject constructor(
             }
         }
 
-    private fun updateState(trackId: String, progress: Float, status: DownloadStatus) {
+    private fun updateState(
+        trackId: String,
+        progress: Float,
+        status: DownloadStatus,
+        speedBytesPerSec: Long = 0L
+    ) {
         _downloads.update { current ->
-            current + (trackId to DownloadProgress(trackId, progress, status))
+            current + (trackId to DownloadProgress(trackId, progress, status, speedBytesPerSec))
         }
     }
 
     companion object {
         const val APP_FOLDER_NAME = "LowKey"
+        private const val PARALLEL_SEGMENTS = 4
+        private const val MIN_SEGMENTED_BYTES = 512 * 1024L
+        private const val IO_BUFFER_BYTES = 64 * 1024
+        private const val YOUTUBE_USER_AGENT =
+            "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14)"
 
         fun formatBytes(bytes: Long): String {
             val gb = bytes / (1024.0 * 1024.0 * 1024.0)

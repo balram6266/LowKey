@@ -18,8 +18,8 @@ android {
         applicationId = "com.lowkey.music"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
 
         buildConfigField("String", "GITHUB_REPO", "\"balram6266/LowKey\"")
 

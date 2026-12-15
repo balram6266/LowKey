@@ -3,4 +3,5 @@
     <string name="app_name">LowKey</string>
     <string name="notification_channel_playback">Playback</string>
     <string name="notification_channel_downloads">Offline Downloads</string>
+    <string name="notification_channel_updates">App Updates</string>
 </resources>

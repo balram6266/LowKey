@@ -175,8 +175,10 @@ class PlayerController @Inject constructor(
             )
         }
 
-        // Seamless Infinite Radio continuation when approaching end of queue (disabled for Jam guests)
+        // Seamless Infinite Radio continuation when approaching end of queue (disabled for Jam guests & pure local device tracks)
+        val isPureLocalTrack = currentTrack?.id?.startsWith("local_ms_") == true
         if (!isJamGuestMode &&
+            !isPureLocalTrack &&
             _state.value.infiniteRadioEnabled &&
             currentTrack != null &&
             currentIdx >= 0 &&
@@ -508,20 +510,28 @@ class PlayerController @Inject constructor(
         }
     }
 
-    private fun Track.toMediaItem(): MediaItem = LowKeyPlaybackService.TrackToMediaItem(
-        id = id,
-        title = title,
-        artist = artist,
-        artistId = artistId,
-        album = album,
-        artworkUrl = artworkUrl,
-        durationMs = durationMs,
-        badge = audioQualityBadge
-    )
+    private fun Track.toMediaItem(): MediaItem {
+        audioFormatMonitor.registerLocalSource(id, contentUri, localFilePath)
+        return LowKeyPlaybackService.TrackToMediaItem(
+            id = id,
+            title = title,
+            artist = artist,
+            artistId = artistId,
+            album = album,
+            artworkUrl = artworkUrl,
+            durationMs = durationMs,
+            badge = audioQualityBadge,
+            contentUri = contentUri,
+            localFilePath = localFilePath,
+            genre = genre
+        )
+    }
 
     private fun MediaItem.toDomainTrack(): Track {
         val meta = mediaMetadata
         val extras = meta.extras
+        val contentUri = extras?.getString("contentUri")
+        val localFilePath = extras?.getString("localFilePath")
         return Track(
             id = mediaId,
             title = meta.title?.toString().orEmpty().ifBlank { "Unknown Title" },
@@ -530,6 +540,10 @@ class PlayerController @Inject constructor(
             album = meta.albumTitle?.toString(),
             durationMs = extras?.getLong("durationMs") ?: 0L,
             artworkUrl = meta.artworkUri?.toString(),
+            isDownloaded = !contentUri.isNullOrBlank() || !localFilePath.isNullOrBlank(),
+            localFilePath = localFilePath,
+            contentUri = contentUri,
+            genre = extras?.getString("genre"),
             audioQualityBadge = extras?.getString("badge") ?: "OPUS 251"
         )
     }

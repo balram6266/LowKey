@@ -690,7 +690,9 @@ class InnerTubeClient @Inject constructor(
         var resolvedId = artistId?.takeIf { it.isNotBlank() }
         var resolvedName = primaryName
         var resolvedArtwork: String? = null
+        var motionArtworkUrl: String? = null
         var subscribers: String? = null
+        var monthlyListeners: String? = null
         var description: String? = null
 
         if (resolvedId == null) {
@@ -709,6 +711,7 @@ class InnerTubeClient @Inject constructor(
         val songs = mutableListOf<Track>()
         val albums = mutableListOf<AlbumSummary>()
         val singles = mutableListOf<AlbumSummary>()
+        val similarArtists = mutableListOf<ArtistSummary>()
         var allSongsBrowseId: String? = null
 
         if (!resolvedId.isNullOrBlank()) {
@@ -724,12 +727,26 @@ class InnerTubeClient @Inject constructor(
                         val thumb = upscaleYtThumb(extractBestThumbnail(header["thumbnail"]))
                             ?: upscaleYtThumb(extractBestThumbnail(header["foregroundThumbnail"]))
                         if (!thumb.isNullOrBlank()) resolvedArtwork = thumb
+
+                        val motionThumb = upscaleYtThumb(
+                            extractBestThumbnail(
+                                header["animatedThumbnail"]?.jsonObject
+                                    ?: header["movingThumbnail"]?.jsonObject
+                                    ?: header["backgroundThumbnail"]?.jsonObject
+                            )
+                        )
+                        if (!motionThumb.isNullOrBlank() && motionThumb != resolvedArtwork) {
+                            motionArtworkUrl = motionThumb
+                        }
+
                         val subText = extractRunsText(
                             header["subscriptionButton"]?.jsonObject
                                 ?.get("subscribeButtonRenderer")?.jsonObject
                                 ?.get("subscriberCountText")
                         )
                         if (subText.isNotBlank()) subscribers = subText
+                        val monthlyText = extractRunsText(header["monthlyListenerCount"])
+                        if (monthlyText.isNotBlank()) monthlyListeners = monthlyText
                         val descText = extractRunsText(header["description"])
                         if (descText.isNotBlank()) description = descText
                     }
@@ -760,28 +777,52 @@ class InnerTubeClient @Inject constructor(
                                 ?.get("musicCarouselShelfBasicHeaderRenderer")?.jsonObject
                                 ?.get("title")
                         )
-                        val targetList = when {
-                            shelfTitle.contains("Single", ignoreCase = true) -> singles
-                            shelfTitle.contains("Album", ignoreCase = true) -> albums
-                            else -> null
-                        }
-                        if (targetList != null) {
+                        val isSimilarShelf = shelfTitle.contains("Fans might", ignoreCase = true) ||
+                            shelfTitle.contains("Similar", ignoreCase = true) ||
+                            shelfTitle.contains("Related", ignoreCase = true)
+                        if (isSimilarShelf) {
                             carousel["contents"]?.jsonArray?.forEach { entry ->
                                 entry.jsonObject["musicTwoRowItemRenderer"]?.jsonObject?.let { twoRow ->
                                     val bId = twoRow["navigationEndpoint"]?.jsonObject
                                         ?.get("browseEndpoint")?.jsonObject
                                         ?.get("browseId")?.jsonPrimitive?.contentOrNull
-                                    val title = extractRunsText(twoRow["title"])
+                                    val name = extractRunsText(twoRow["title"])
                                     val sub = extractRunsText(twoRow["subtitle"])
                                     val thumb = upscaleYtThumb(extractBestThumbnail(twoRow["thumbnailRenderer"]))
-                                    if (!bId.isNullOrBlank() && title.isNotBlank()) {
-                                        targetList += AlbumSummary(
+                                    if (!bId.isNullOrBlank() && name.isNotBlank()) {
+                                        similarArtists += ArtistSummary(
                                             id = bId,
-                                            title = title,
-                                            artist = resolvedName,
-                                            year = sub.takeIf { it.isNotBlank() },
+                                            name = name,
+                                            subscribers = sub.takeIf { it.isNotBlank() },
                                             artworkUrl = thumb
                                         )
+                                    }
+                                }
+                            }
+                        } else {
+                            val targetList = when {
+                                shelfTitle.contains("Single", ignoreCase = true) -> singles
+                                shelfTitle.contains("Album", ignoreCase = true) -> albums
+                                else -> null
+                            }
+                            if (targetList != null) {
+                                carousel["contents"]?.jsonArray?.forEach { entry ->
+                                    entry.jsonObject["musicTwoRowItemRenderer"]?.jsonObject?.let { twoRow ->
+                                        val bId = twoRow["navigationEndpoint"]?.jsonObject
+                                            ?.get("browseEndpoint")?.jsonObject
+                                            ?.get("browseId")?.jsonPrimitive?.contentOrNull
+                                        val title = extractRunsText(twoRow["title"])
+                                        val sub = extractRunsText(twoRow["subtitle"])
+                                        val thumb = upscaleYtThumb(extractBestThumbnail(twoRow["thumbnailRenderer"]))
+                                        if (!bId.isNullOrBlank() && title.isNotBlank()) {
+                                            targetList += AlbumSummary(
+                                                id = bId,
+                                                title = title,
+                                                artist = resolvedName,
+                                                year = sub.takeIf { it.isNotBlank() },
+                                                artworkUrl = thumb
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -811,19 +852,52 @@ class InnerTubeClient @Inject constructor(
             }
         }
 
-        val dedupedSongs = songs.distinctBy { it.id }
+        val albumYearLookup = (albums + singles).associate { rel ->
+            rel.title.lowercase() to Regex("""(19|20)\d{2}""").find(rel.year.orEmpty())?.value?.toIntOrNull()
+        }
+        val inferredArtistGenres = inferGenres(
+            text = listOfNotNull(resolvedName, description, songs.joinToString(" ") { "${it.title} ${it.album.orEmpty()}" }).joinToString(" ")
+        )
+        val primaryGenre = inferredArtistGenres.firstOrNull() ?: "Pop"
+        val dedupedSongs = songs.distinctBy { it.id }.map { track ->
+            val trackGenres = inferGenres("${track.title} ${track.album.orEmpty()} ${track.artist}")
+            val resolvedGenre = track.genre ?: trackGenres.firstOrNull() ?: primaryGenre
+            val resolvedYear = track.releaseYear ?: track.album?.let { albumYearLookup[it.lowercase()] }
+            track.copy(genre = resolvedGenre, releaseYear = resolvedYear)
+        }
         val finalArtwork = resolvedArtwork ?: dedupedSongs.firstOrNull()?.artworkUrl
+        val originSnippet = extractOriginSnippet(description, albums + singles)
 
         ArtistProfile(
             id = resolvedId ?: "name:${resolvedName.lowercase()}",
             name = resolvedName,
             artworkUrl = finalArtwork,
+            motionArtworkUrl = motionArtworkUrl,
             subscribers = subscribers,
+            monthlyListeners = monthlyListeners ?: subscribers,
             description = description,
+            originInfo = originSnippet,
+            genres = inferredArtistGenres,
             songs = dedupedSongs,
             albums = albums.distinctBy { it.id },
-            singles = singles.distinctBy { it.id }
+            singles = singles.distinctBy { it.id },
+            similarArtists = similarArtists.distinctBy { it.id }
         )
+    }
+
+    private fun extractOriginSnippet(description: String?, releases: List<AlbumSummary>): String? {
+        val years = releases.mapNotNull { Regex("""(19|20)\d{2}""").find(it.year.orEmpty())?.value?.toIntOrNull() }
+        val activeRange = if (years.isNotEmpty()) {
+            val minY = years.min()
+            val maxY = years.max()
+            if (minY == maxY) "Active $minY" else "Active $minY – $maxY"
+        } else null
+
+        val originMatch = description?.let {
+            Regex("""(?:born in|from|formed in|based in)\s+([A-Z][A-Za-z\s,]{2,36})""")
+                .find(it)?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', ',')
+        }
+        return listOfNotNull(originMatch, activeRange).takeIf { it.isNotEmpty() }?.joinToString(" • ")
     }
 
     private fun extractOverlayVideoId(renderer: JsonObject): String? {
@@ -998,5 +1072,26 @@ class InnerTubeClient @Inject constructor(
         private const val ORIGIN = "https://music.youtube.com"
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+
+        private val GENRE_RULES: List<Pair<String, List<String>>> = listOf(
+            "Hip-Hop" to listOf("hip hop", "hip-hop", "rap", "rapper", "trap", "drill", "freestyle", "mc ", "cypher", "808"),
+            "Punjabi" to listOf("punjabi", "bhangra", "jatt", "chandigarh", "sidhu", "diljit", "karan aujla", "ap dhillon"),
+            "Indian Pop" to listOf("indian pop", "hindi", "bollywood", "desi", "indipop", "arijit", "shreya", "atif", "pritam", "lofi hindi"),
+            "R&B" to listOf("r&b", "soul", "neo soul", "neo-soul", "smooth", "the weeknd", "sza", "frank ocean"),
+            "K-Pop" to listOf("k-pop", "kpop", "korean", "bts", "blackpink", "seoul", "stray kids", "newjeans"),
+            "Lo-Fi" to listOf("lofi", "lo-fi", "chillhop", "chill beats", "slowed", "reverb", "unplugged", "acoustic"),
+            "Jazz" to listOf("jazz", "saxophone", "blues", "bebop", "swing", "bossa"),
+            "Electronic" to listOf("edm", "electronic", "synth", "house", "techno", "dubstep", "remix", "dj "),
+            "Rock" to listOf("rock", "metal", "punk", "guitar", "indie rock", "grunge", "band"),
+            "Pop" to listOf("pop", "singer", "songwriter", "chart", "ballad", "vocal")
+        )
+
+        fun inferGenres(text: String): List<String> {
+            val lower = text.lowercase()
+            val matched = GENRE_RULES.mapNotNull { (genre, keywords) ->
+                if (keywords.any { lower.contains(it) }) genre else null
+            }
+            return matched.ifEmpty { listOf("Pop", "Indie") }.distinct().take(4)
+        }
     }
 }

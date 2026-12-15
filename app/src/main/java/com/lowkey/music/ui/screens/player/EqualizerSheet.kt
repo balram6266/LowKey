@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import com.lowkey.music.domain.model.DolbyAtmosMode
 import com.lowkey.music.domain.model.EqState
 import com.lowkey.music.domain.model.EqualizerPreset
+import com.lowkey.music.player.dsp.SpatializerStatus
 import com.lowkey.music.ui.theme.LocalDynamicPalette
 import com.lowkey.music.ui.theme.LowKeyColors
 import com.lowkey.music.ui.theme.LowKeyTextStyles
@@ -62,6 +63,7 @@ import kotlin.math.roundToInt
 @Composable
 fun EqualizerSheet(
     eqState: EqState,
+    spatializerStatus: SpatializerStatus = SpatializerStatus(),
     onDismiss: () -> Unit,
     onToggleEqEnabled: (Boolean) -> Unit,
     onSelectPreset: (EqualizerPreset) -> Unit,
@@ -88,6 +90,7 @@ fun EqualizerSheet(
         ) {
             EqualizerAndEffectsContent(
                 eqState = eqState,
+                spatializerStatus = spatializerStatus,
                 onToggleEqEnabled = onToggleEqEnabled,
                 onSelectPreset = onSelectPreset,
                 onUpdateBand = onUpdateBand,
@@ -103,6 +106,7 @@ fun EqualizerSheet(
 @Composable
 fun EqualizerAndEffectsContent(
     eqState: EqState,
+    spatializerStatus: SpatializerStatus = SpatializerStatus(),
     onToggleEqEnabled: (Boolean) -> Unit,
     onSelectPreset: (EqualizerPreset) -> Unit,
     onUpdateBand: (Int, Float) -> Unit,
@@ -235,7 +239,15 @@ fun EqualizerAndEffectsContent(
                     )
                     Column {
                         Text("Dolby Atmos", style = MaterialTheme.typography.titleLarge, color = LowKeyColors.InkPrimary)
-                        Text("Binaural 3D Spatial + Multi-Band DSP", style = MaterialTheme.typography.bodyMedium, color = LowKeyColors.InkSecondary)
+                        Text(
+                            text = if (eqState.dolbyAtmosEnabled) {
+                                spatializerStatus.engineLabel
+                            } else {
+                                "Binaural 3D Spatial + Multi-Band DSP (Online & Offline)"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = LowKeyColors.InkSecondary
+                        )
                     }
                 }
                 Switch(

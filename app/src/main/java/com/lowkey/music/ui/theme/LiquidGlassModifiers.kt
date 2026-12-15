@@ -46,6 +46,7 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.lowkey.music.domain.model.AppTheme
 
 /**
  * Shared real-time backdrop layer captured from the underlying scrollable UI so floating
@@ -96,9 +97,43 @@ fun RealTimeLiquidGlassBox(
     content: @Composable BoxScope.() -> Unit
 ) {
     val backdropState = LocalBackdropBlurState.current
+    val isLiquidGlass = LocalIsLiquidGlassEnabled.current
+    val activeTheme = LocalActiveTheme.current
     val blurMultiplier = LocalGlassBlurIntensity.current
     val density = LocalDensity.current.density
     var containerOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+
+    if (!isLiquidGlass) {
+        val opaqueFill = if (activeTheme == AppTheme.GTA_VI) {
+            ViceNeonColors.DuskSurface
+        } else {
+            LowKeyColors.OpaqueDarkSurface
+        }
+        val opaqueBorder = if (activeTheme == AppTheme.GTA_VI) {
+            ViceNeonColors.RimMagenta
+        } else {
+            LowKeyColors.OpaqueDarkBorder
+        }
+        Box(
+            modifier = modifier
+                .clip(shape)
+                .background(opaqueFill, shape)
+                .drawWithCache {
+                    val strokePx = 1.dp.toPx()
+                    val outline = shape.createOutline(size, layoutDirection, this)
+                    onDrawBehind {
+                        drawOutline(
+                            outline = outline,
+                            color = opaqueBorder,
+                            style = Stroke(width = strokePx)
+                        )
+                    }
+                }
+        ) {
+            content()
+        }
+        return
+    }
 
     val blurEffect = remember(blurRadiusDp, blurMultiplier, density) {
         val radiusPx = (blurRadiusDp.value * density * blurMultiplier.coerceIn(0.35f, 1.5f)).coerceAtLeast(1f)
@@ -142,29 +177,48 @@ fun RealTimeLiquidGlassBox(
         }
 
         // Translucent tinted glass overlay + specular light border
+        val effectiveTint = if (activeTheme == AppTheme.GTA_VI) ViceNeonColors.DuskSurface else tintColor
         Box(
             modifier = Modifier
                 .matchParentSize()
-                .background(tintColor.copy(alpha = tintAlpha.coerceIn(0.22f, 0.72f)))
+                .background(effectiveTint.copy(alpha = tintAlpha.coerceIn(0.22f, 0.78f)))
                 .drawWithCache {
                     val strokePx = 0.9.dp.toPx().coerceAtLeast(1.2f)
                     val sheenBrush = Brush.linearGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = 0.22f),
-                            Color.White.copy(alpha = 0.06f),
-                            Color.White.copy(alpha = 0.02f),
-                            Color.White.copy(alpha = 0.14f)
-                        ),
+                        colors = if (activeTheme == AppTheme.GTA_VI) {
+                            listOf(
+                                ViceNeonColors.SunsetMagenta.copy(alpha = 0.22f),
+                                ViceNeonColors.MiamiCoral.copy(alpha = 0.08f),
+                                Color.Transparent,
+                                ViceNeonColors.PalmCyan.copy(alpha = 0.16f)
+                            )
+                        } else {
+                            listOf(
+                                Color.White.copy(alpha = 0.22f),
+                                Color.White.copy(alpha = 0.06f),
+                                Color.White.copy(alpha = 0.02f),
+                                Color.White.copy(alpha = 0.14f)
+                            )
+                        },
                         start = Offset.Zero,
                         end = Offset(size.width, size.height)
                     )
                     val rimBrush = Brush.linearGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = specularTopAlpha),
-                            Color.White.copy(alpha = 0.18f),
-                            Color.White.copy(alpha = 0.09f),
-                            Color.White.copy(alpha = specularTopAlpha * 0.56f)
-                        ),
+                        colors = if (activeTheme == AppTheme.GTA_VI) {
+                            listOf(
+                                ViceNeonColors.SunsetMagenta.copy(alpha = specularTopAlpha),
+                                ViceNeonColors.MiamiCoral.copy(alpha = 0.28f),
+                                ViceNeonColors.PalmCyan.copy(alpha = 0.24f),
+                                ViceNeonColors.PalmCyan.copy(alpha = specularTopAlpha * 0.72f)
+                            )
+                        } else {
+                            listOf(
+                                Color.White.copy(alpha = specularTopAlpha),
+                                Color.White.copy(alpha = 0.18f),
+                                Color.White.copy(alpha = 0.09f),
+                                Color.White.copy(alpha = specularTopAlpha * 0.56f)
+                            )
+                        },
                         start = Offset.Zero,
                         end = Offset(size.width, size.height)
                     )
@@ -200,8 +254,51 @@ fun Modifier.liquidGlass(
     shadowElevation: Dp = 14.dp,
     ambientGlowColor: Color = Color.White
 ): Modifier = composed {
+    val isLiquidGlass = LocalIsLiquidGlassEnabled.current
+    val activeTheme = LocalActiveTheme.current
     val blurMultiplier = LocalGlassBlurIntensity.current
-    val resolvedTintAlpha = tintAlpha.coerceIn(0.16f, 0.72f)
+
+    if (!isLiquidGlass) {
+        val opaqueBg = when {
+            activeTheme == AppTheme.GTA_VI && tintColor != LowKeyColors.GlassTintDark && tintColor != Color.White ->
+                tintColor.copy(alpha = 0.26f)
+            activeTheme == AppTheme.GTA_VI -> ViceNeonColors.DuskSurface
+            tintColor != LowKeyColors.GlassTintDark && tintColor != Color.White && tintColor != LowKeyColors.Obsidian ->
+                tintColor.copy(alpha = 0.24f)
+            else -> LowKeyColors.OpaqueDarkSurface
+        }
+        val baseOpaqueSurface = if (activeTheme == AppTheme.GTA_VI) {
+            ViceNeonColors.DuskSurface
+        } else {
+            LowKeyColors.OpaqueDarkSurface
+        }
+        val borderColor = if (activeTheme == AppTheme.GTA_VI) {
+            ViceNeonColors.RimMagenta
+        } else {
+            LowKeyColors.OpaqueDarkBorder
+        }
+        return@composed this
+            .clip(shape)
+            .background(baseOpaqueSurface, shape)
+            .background(opaqueBg, shape)
+            .drawWithCache {
+                val strokePx = borderWidth.toPx().coerceAtLeast(1.0f)
+                val outline = shape.createOutline(size, layoutDirection, this)
+                onDrawWithContent {
+                    drawContent()
+                    drawOutline(
+                        outline = outline,
+                        color = borderColor,
+                        style = Stroke(width = strokePx)
+                    )
+                }
+            }
+    }
+
+    val resolvedTintColor = if (activeTheme == AppTheme.GTA_VI && tintColor == LowKeyColors.GlassTintDark) {
+        ViceNeonColors.DuskSurface
+    } else tintColor
+    val resolvedTintAlpha = tintAlpha.coerceIn(0.16f, 0.78f)
     val mistAlpha = 0.10f * blurMultiplier.coerceIn(0.45f, 1.35f)
     val resolvedSheen = sheenAlpha * (0.82f + 0.18f * blurMultiplier)
 
@@ -214,39 +311,65 @@ fun Modifier.liquidGlass(
             clip = false
         )
         .clip(shape)
-        .background(tintColor.copy(alpha = resolvedTintAlpha), shape)
+        .background(resolvedTintColor.copy(alpha = resolvedTintAlpha), shape)
         .drawWithCache {
             val strokePx = borderWidth.toPx().coerceAtLeast(1.1f)
             val glowStrokePx = strokePx * 2.4f
 
             val luminousMist = Brush.linearGradient(
-                colors = listOf(
-                    Color.White.copy(alpha = mistAlpha + resolvedSheen * 0.62f),
-                    Color.White.copy(alpha = mistAlpha * 0.60f),
-                    Color.White.copy(alpha = mistAlpha * 0.30f),
-                    Color.White.copy(alpha = mistAlpha + resolvedSheen * 0.34f)
-                ),
+                colors = if (activeTheme == AppTheme.GTA_VI) {
+                    listOf(
+                        ViceNeonColors.SunsetMagenta.copy(alpha = mistAlpha + resolvedSheen * 0.55f),
+                        ViceNeonColors.MiamiCoral.copy(alpha = mistAlpha * 0.55f),
+                        Color.Transparent,
+                        ViceNeonColors.PalmCyan.copy(alpha = mistAlpha + resolvedSheen * 0.40f)
+                    )
+                } else {
+                    listOf(
+                        Color.White.copy(alpha = mistAlpha + resolvedSheen * 0.62f),
+                        Color.White.copy(alpha = mistAlpha * 0.60f),
+                        Color.White.copy(alpha = mistAlpha * 0.30f),
+                        Color.White.copy(alpha = mistAlpha + resolvedSheen * 0.34f)
+                    )
+                },
                 start = Offset.Zero,
                 end = Offset(size.width, size.height)
             )
 
             val specularRim = Brush.linearGradient(
-                colors = listOf(
-                    Color.White.copy(alpha = specularTopAlpha),
-                    Color.White.copy(alpha = specularTopAlpha * 0.24f),
-                    Color.White.copy(alpha = 0.10f),
-                    Color.White.copy(alpha = specularTopAlpha * 0.62f)
-                ),
+                colors = if (activeTheme == AppTheme.GTA_VI) {
+                    listOf(
+                        ViceNeonColors.SunsetMagenta.copy(alpha = specularTopAlpha * 0.78f),
+                        ViceNeonColors.MiamiCoral.copy(alpha = specularTopAlpha * 0.32f),
+                        ViceNeonColors.PalmCyan.copy(alpha = 0.18f),
+                        ViceNeonColors.PalmCyan.copy(alpha = specularTopAlpha * 0.72f)
+                    )
+                } else {
+                    listOf(
+                        Color.White.copy(alpha = specularTopAlpha),
+                        Color.White.copy(alpha = specularTopAlpha * 0.24f),
+                        Color.White.copy(alpha = 0.10f),
+                        Color.White.copy(alpha = specularTopAlpha * 0.62f)
+                    )
+                },
                 start = Offset.Zero,
                 end = Offset(size.width, size.height)
             )
 
             val softRimHalo = Brush.linearGradient(
-                colors = listOf(
-                    Color.White.copy(alpha = specularTopAlpha * 0.22f),
-                    Color.Transparent,
-                    Color.White.copy(alpha = specularTopAlpha * 0.16f)
-                ),
+                colors = if (activeTheme == AppTheme.GTA_VI) {
+                    listOf(
+                        ViceNeonColors.SunsetMagenta.copy(alpha = specularTopAlpha * 0.22f),
+                        Color.Transparent,
+                        ViceNeonColors.PalmCyan.copy(alpha = specularTopAlpha * 0.18f)
+                    )
+                } else {
+                    listOf(
+                        Color.White.copy(alpha = specularTopAlpha * 0.22f),
+                        Color.Transparent,
+                        Color.White.copy(alpha = specularTopAlpha * 0.16f)
+                    )
+                },
                 start = Offset.Zero,
                 end = Offset(size.width, size.height)
             )
@@ -318,9 +441,11 @@ fun LiquidGlassPanel(
     ambientGlowColor: Color = Color.White,
     content: @Composable BoxScope.() -> Unit
 ) {
+    val isLiquidGlass = LocalIsLiquidGlassEnabled.current
     val blurMultiplier = LocalGlassBlurIntensity.current
     val density = LocalDensity.current.density
-    val cachedBlur = remember(blurRadiusDp, blurMultiplier, density) {
+    val cachedBlur = remember(blurRadiusDp, blurMultiplier, density, isLiquidGlass) {
+        if (!isLiquidGlass) return@remember null
         val radiusPx = blurRadiusDp.value * density * blurMultiplier
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && radiusPx > 1f) {
             RenderEffect

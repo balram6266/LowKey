@@ -1,5 +1,9 @@
 package com.lowkey.music.player.dsp
 
+import android.content.Context
+import android.media.AudioManager
+import android.media.Spatializer
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
@@ -9,20 +13,34 @@ import android.os.Build
 import com.lowkey.music.domain.model.DolbyAtmosMode
 import com.lowkey.music.domain.model.EqState
 import com.lowkey.music.domain.model.EqualizerPreset
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.Executors
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.roundToInt
+
+data class SpatializerStatus(
+    val isHardwareSupported: Boolean = false,
+    val isSystemSpatializerEnabled: Boolean = false,
+    val isDolbyHardwareDetected: Boolean = false,
+    val engineLabel: String = "Internal Binaural Spatializer"
+)
 
 /**
  * Audiophile DSP engine with INDEPENDENT toggles and real hardware DSP pipelines:
  * 1. 10-Band Equalizer (equalizerEnabled)
  * 2. Bass Boost (bassBoostEnabled + bassBoostStrength -> Hardware BassBoost + Sub-Bass EQ boost)
- * 3. Dolby Atmos Spatial (dolbyAtmosEnabled + atmosMode -> Binaural Virtualizer + 3-band MBC + Spatial curve)
+ * 3. Dolby Atmos Spatial (dolbyAtmosEnabled + atmosMode -> Hardware Spatializer sync + Binaural Virtualizer fallback + 3-band MBC + Spatial curve)
  * 4. Audio Enhancement / Normalization (LoudnessEnhancer + Limiter headroom)
  */
 @Suppress("DEPRECATION")
 @Singleton
-class AudioEffectsController @Inject constructor() {
+class AudioEffectsController @Inject constructor(
+    @ApplicationContext private val context: Context
+) {
 
     private var currentSessionId: Int = 0
     private var dynamicsProcessing: DynamicsProcessing? = null
@@ -35,10 +53,93 @@ class AudioEffectsController @Inject constructor() {
     private var normalizationEnabled: Boolean = true
     private var enhancementEnabled: Boolean = true
 
+    private val _spatializerStatus = MutableStateFlow(SpatializerStatus())
+    val spatializerStatus: StateFlow<SpatializerStatus> = _spatializerStatus.asStateFlow()
+
+    private var spatializerListenerRegistered = false
+    private val spatializerExecutor = Executors.newSingleThreadExecutor()
+
     private val enhancementShelfDb = listOf(0.6f, 1.2f, 0.5f, 0f, -0.2f, 0.3f, 0.7f, 1.0f, 1.3f, 1.6f)
     private val atmosMusicCurveDb = listOf(2.0f, 3.0f, 1.0f, -1.5f, -1.0f, 0.8f, 2.2f, 2.8f, 3.6f, 4.0f)
     private val atmosStageCurveDb = listOf(3.0f, 4.0f, 1.2f, -2.0f, -2.5f, 0.5f, 2.5f, 3.5f, 4.5f, 4.8f)
     private val atmosNightCurveDb = listOf(1.5f, 2.5f, 1.5f, 0.5f, 1.0f, 2.8f, 3.2f, 2.0f, 1.5f, 1.2f)
+
+    init {
+        refreshSpatializerStatus()
+        registerSystemSpatializerListener()
+    }
+
+    private fun registerSystemSpatializerListener() {
+        if (spatializerListenerRegistered || Build.VERSION.SDK_INT < Build.VERSION_CODES.S_V2) return
+        runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val sp = am.spatializer
+            sp.addOnSpatializerStateChangedListener(
+                spatializerExecutor,
+                object : Spatializer.OnSpatializerStateChangedListener {
+                    override fun onSpatializerEnabledChanged(spat: Spatializer, enabled: Boolean) {
+                        refreshSpatializerStatus()
+                        applyEqState(lastEqState)
+                    }
+
+                    override fun onSpatializerAvailableChanged(spat: Spatializer, available: Boolean) {
+                        refreshSpatializerStatus()
+                        applyEqState(lastEqState)
+                    }
+                }
+            )
+            spatializerListenerRegistered = true
+        }
+    }
+
+    fun refreshSpatializerStatus() {
+        val dolbyHardware = runCatching {
+            AudioEffect.queryEffects()?.any { desc ->
+                val name = desc.name.orEmpty()
+                val impl = desc.implementor.orEmpty()
+                name.contains("dolby", true) ||
+                    name.contains("atmos", true) ||
+                    impl.contains("dolby", true)
+            } == true
+        }.getOrDefault(false)
+
+        var hwSupported = dolbyHardware
+        var sysEnabled = false
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
+            runCatching {
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val sp = am?.spatializer
+                if (sp != null) {
+                    val levelAvailable = sp.immersiveAudioLevel != Spatializer.SPATIALIZER_IMMERSIVE_LEVEL_NONE
+                    hwSupported = hwSupported || (levelAvailable && sp.isAvailable)
+                    sysEnabled = sp.isAvailable && sp.isEnabled
+                }
+            }
+        }
+
+        val label = when {
+            dolbyHardware && sysEnabled -> "Hardware Dolby Atmos + DSP Active"
+            hwSupported && sysEnabled -> "System Spatializer + DSP Synced"
+            dolbyHardware -> "Dolby Audio Engine + Internal Spatializer"
+            else -> "Internal Binaural Spatializer"
+        }
+
+        _spatializerStatus.value = SpatializerStatus(
+            isHardwareSupported = hwSupported,
+            isSystemSpatializerEnabled = sysEnabled,
+            isDolbyHardwareDetected = dolbyHardware,
+            engineLabel = label
+        )
+    }
+
+    @Synchronized
+    fun reapplyToCurrentSession() {
+        if (currentSessionId != 0) {
+            applyEqState(lastEqState)
+            applyNormalization(normalizationEnabled)
+        }
+    }
 
     @Synchronized
     fun attachToSession(audioSessionId: Int) {
@@ -195,6 +296,7 @@ class AudioEffectsController @Inject constructor() {
 
         virtualizer?.let { virt ->
             runCatching {
+                val systemSpatializerActive = _spatializerStatus.value.isSystemSpatializerEnabled
                 virt.enabled = atmosActive
                 if (atmosActive) {
                     runCatching {
@@ -205,10 +307,20 @@ class AudioEffectsController @Inject constructor() {
                         }
                     }
                     if (virt.strengthSupported) {
-                        val virtStrength = when (state.atmosMode) {
-                            DolbyAtmosMode.STAGE_3D -> 1000.toShort()
-                            DolbyAtmosMode.MUSIC -> 880.toShort()
-                            DolbyAtmosMode.NIGHT -> 680.toShort()
+                        // When system hardware Spatializer is already active, blend gently to prevent phase doubling;
+                        // otherwise engage full internal binaural spatializer fallback.
+                        val virtStrength = if (systemSpatializerActive) {
+                            when (state.atmosMode) {
+                                DolbyAtmosMode.STAGE_3D -> 520.toShort()
+                                DolbyAtmosMode.MUSIC -> 420.toShort()
+                                DolbyAtmosMode.NIGHT -> 340.toShort()
+                            }
+                        } else {
+                            when (state.atmosMode) {
+                                DolbyAtmosMode.STAGE_3D -> 1000.toShort()
+                                DolbyAtmosMode.MUSIC -> 880.toShort()
+                                DolbyAtmosMode.NIGHT -> 680.toShort()
+                            }
                         }
                         virt.setStrength(virtStrength)
                     }

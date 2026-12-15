@@ -31,6 +31,23 @@ object LowKeyColors {
     val SpecularSoft = Color(0x14FFFFFF)     // ~8% white mid edge
     val SpecularFaint = Color(0x05FFFFFF)    // ~2% bottom edge
     val DividerHairline = Color(0x14FFFFFF)
+
+    // Opaque Dark Mode Surface Tokens (Zero Blur / Zero Glass)
+    val OpaqueDarkSurface = Color(0xFF12131A)
+    val OpaqueDarkElevated = Color(0xFF1A1C26)
+    val OpaqueDarkBorder = Color(0xFF282B3A)
+}
+
+object ViceNeonColors {
+    val TwilightBase = Color(0xFF0B0614)
+    val DuskSurface = Color(0xFF170D29)
+    val DuskElevated = Color(0xFF22143B)
+    val SunsetMagenta = Color(0xFFFF2E93)
+    val MiamiCoral = Color(0xFFFF7A45)
+    val PalmCyan = Color(0xFF00F0FF)
+    val RimMagenta = Color(0x4DFF2E93)
+    val RimCyan = Color(0x4200F0FF)
+    val SubtleDuskBorder = Color(0x33FF2E93)
 }
 
 @Immutable
@@ -44,5 +61,13 @@ data class DynamicTrackPalette(
 ) {
     companion object {
         val Default = DynamicTrackPalette()
+        val ViceNeon = DynamicTrackPalette(
+            primaryGlow = ViceNeonColors.SunsetMagenta,
+            secondaryGlow = ViceNeonColors.MiamiCoral,
+            tertiaryAccent = ViceNeonColors.PalmCyan,
+            deepShadow = ViceNeonColors.TwilightBase,
+            dominantDark = ViceNeonColors.DuskSurface,
+            onAccent = ViceNeonColors.TwilightBase
+        )
     }
 }

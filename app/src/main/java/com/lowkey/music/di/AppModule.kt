@@ -66,7 +66,8 @@ object AppModule {
             .addMigrations(
                 LowKeyDatabase.MIGRATION_1_2,
                 LowKeyDatabase.MIGRATION_2_3,
-                LowKeyDatabase.MIGRATION_3_4
+                LowKeyDatabase.MIGRATION_3_4,
+                LowKeyDatabase.MIGRATION_4_5
             )
             .build()
 

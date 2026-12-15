@@ -2,8 +2,12 @@ package com.lowkey.music.ui.screens.profile
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,15 +28,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.CircularProgressIndicator
@@ -51,21 +57,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import com.lowkey.music.BuildConfig
 import com.lowkey.music.R
+import com.lowkey.music.data.local.prefs.LocalProfilePhoto
+import com.lowkey.music.domain.model.AppTheme
 import com.lowkey.music.domain.model.AudioQualityTier
 import com.lowkey.music.domain.model.DolbyAtmosMode
 import com.lowkey.music.domain.model.EqState
 import com.lowkey.music.domain.model.EqualizerPreset
+import com.lowkey.music.player.dsp.SpatializerStatus
 import com.lowkey.music.ui.components.BespokeArtwork
 import com.lowkey.music.ui.screens.library.YtMusicLoginDialog
 import com.lowkey.music.ui.screens.player.EqualizerAndEffectsContent
@@ -73,9 +88,11 @@ import com.lowkey.music.ui.screens.player.NowPlayingViewModel
 import com.lowkey.music.ui.theme.LocalDynamicPalette
 import com.lowkey.music.ui.theme.LowKeyColors
 import com.lowkey.music.ui.theme.LowKeyTextStyles
+import com.lowkey.music.ui.theme.ViceNeonColors
 import com.lowkey.music.ui.theme.liquidGlass
 import com.lowkey.music.ui.theme.liquidGlassPill
 import com.lowkey.music.ui.theme.tactileClickable
+import java.io.File
 import kotlin.math.roundToInt
 
 @Composable
@@ -91,12 +108,23 @@ fun ProfileScreen(
 ) {
     val account by viewModel.account.collectAsStateWithLifecycle()
     val settings by viewModel.audioSettings.collectAsStateWithLifecycle()
+    val localPhoto by viewModel.localProfilePhoto.collectAsStateWithLifecycle()
     val eqState by nowPlayingViewModel.eqState.collectAsStateWithLifecycle()
+    val spatializerStatus by nowPlayingViewModel.spatializerStatus.collectAsStateWithLifecycle()
     val downloadedTracks by viewModel.downloadedTracks.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
     val palette = LocalDynamicPalette.current
 
     var showGmailLogin by remember { mutableStateOf(false) }
+    var showAvatarOptions by remember { mutableStateOf(false) }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.saveProfilePhoto(uri)
+        }
+    }
 
     when (activeSubpage) {
         ProfileSubpage.STREAMING_QUALITY -> {
@@ -117,6 +145,7 @@ fun ProfileScreen(
         ProfileSubpage.EQUALIZER_AUDIO_EFFECTS -> {
             EqualizerAndAudioEffectsSubpage(
                 eqState = eqState,
+                spatializerStatus = spatializerStatus,
                 onBack = { onSelectSubpage(ProfileSubpage.MAIN) },
                 onToggleEqEnabled = nowPlayingViewModel::setEqEnabled,
                 onSelectPreset = nowPlayingViewModel::selectEqPreset,
@@ -133,7 +162,9 @@ fun ProfileScreen(
             AppearanceVisualsSubpage(
                 settings = settings,
                 onBack = { onSelectSubpage(ProfileSubpage.MAIN) },
-                onPureAmoledChange = viewModel::setPureAmoledMode,
+                onDarkModeChange = viewModel::setDarkModeEnabled,
+                onLiquidGlassChange = viewModel::setLiquidGlassEnabled,
+                onSelectTheme = viewModel::setActiveTheme,
                 onGlassBlurChange = viewModel::setGlassBlurIntensity,
                 bottomContentPadding = bottomContentPadding
             )
@@ -188,29 +219,13 @@ fun ProfileScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            if (!account.avatarUrl.isNullOrBlank()) {
-                                BespokeArtwork(
-                                    artworkUrl = account.avatarUrl,
-                                    contentDescription = account.displayName,
-                                    cornerRadius = 30.dp,
-                                    modifier = Modifier.size(56.dp)
-                                )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .size(56.dp)
-                                        .clip(CircleShape)
-                                        .background(LowKeyColors.ElevatedSlate),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.AccountCircle,
-                                        contentDescription = null,
-                                        tint = palette.tertiaryAccent,
-                                        modifier = Modifier.size(34.dp)
-                                    )
-                                }
-                            }
+                            EditableProfileAvatar(
+                                localPhoto = localPhoto,
+                                remoteAvatarUrl = account.avatarUrl,
+                                displayName = account.displayName,
+                                accentColor = palette.tertiaryAccent,
+                                onClick = { showAvatarOptions = true }
+                            )
 
                             Spacer(modifier = Modifier.width(14.dp))
 
@@ -344,7 +359,11 @@ fun ProfileScreen(
                             icon = Icons.Rounded.Palette,
                             iconTint = palette.tertiaryAccent,
                             title = "Appearance & Visuals",
-                            subtitle = if (settings.pureAmoledMode) "Luminous Liquid Glass • Pure Dark AMOLED" else "Luminous Liquid Glass • Dynamic Ambient Canvas",
+                            subtitle = buildString {
+                                append(settings.activeTheme.label)
+                                append(" • ")
+                                append(if (settings.isLiquidGlassEnabled) "Liquid Glass" else "Dark Mode")
+                            },
                             onClick = { onSelectSubpage(ProfileSubpage.APPEARANCE_VISUALS) }
                         )
 
@@ -360,7 +379,7 @@ fun ProfileScreen(
                             icon = Icons.Rounded.Info,
                             iconTint = LowKeyColors.RoseHighlight,
                             title = "About LowKey Music",
-                            subtitle = "GitHub: Sahil07ii • X: @BalramSinghJa11",
+                            subtitle = "GitHub: balram6266 • X: @BalramSinghJa11",
                             onClick = { onSelectSubpage(ProfileSubpage.ABOUT) }
                         )
                     }
@@ -415,6 +434,167 @@ fun ProfileScreen(
                 viewModel.onCookieCaptured(cookie, onAccountSynced)
             }
         )
+    }
+
+    if (showAvatarOptions) {
+        val hasLocalPhoto = !localPhoto.path.isNullOrBlank() && File(localPhoto.path!!).exists()
+        ProfileAvatarEditorDialog(
+            hasLocalPhoto = hasLocalPhoto,
+            onChoosePhoto = {
+                showAvatarOptions = false
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onRemovePhoto = {
+                showAvatarOptions = false
+                viewModel.removeProfilePhoto()
+            },
+            onDismiss = { showAvatarOptions = false }
+        )
+    }
+}
+
+@Composable
+private fun EditableProfileAvatar(
+    localPhoto: LocalProfilePhoto,
+    remoteAvatarUrl: String?,
+    displayName: String?,
+    accentColor: Color,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val localFile = remember(localPhoto.path, localPhoto.updatedAtMs) {
+        localPhoto.path?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+    }
+    val monogram = remember(displayName) {
+        displayName?.trim()?.firstOrNull()?.uppercaseChar()?.toString() ?: "L"
+    }
+
+    Box(
+        modifier = Modifier
+            .size(60.dp)
+            .tactileClickable(onClick = onClick)
+    ) {
+        if (localFile != null) {
+            val request = remember(localFile.absolutePath, localPhoto.updatedAtMs) {
+                ImageRequest.Builder(context)
+                    .data(localFile)
+                    .memoryCacheKey("profile_avatar_${localPhoto.updatedAtMs}")
+                    .diskCacheKey("profile_avatar_${localPhoto.updatedAtMs}")
+                    .build()
+            }
+            AsyncImage(
+                model = request,
+                contentDescription = "Profile photo",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(58.dp)
+                    .clip(CircleShape)
+                    .border(1.5.dp, accentColor.copy(alpha = 0.7f), CircleShape)
+            )
+        } else if (!remoteAvatarUrl.isNullOrBlank()) {
+            BespokeArtwork(
+                artworkUrl = remoteAvatarUrl,
+                contentDescription = displayName,
+                cornerRadius = 30.dp,
+                modifier = Modifier.size(58.dp)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(58.dp)
+                    .clip(CircleShape)
+                    .background(accentColor.copy(alpha = 0.22f))
+                    .border(1.5.dp, accentColor.copy(alpha = 0.65f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = monogram,
+                    style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                    color = LowKeyColors.InkPrimary
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(LowKeyColors.Obsidian)
+                .border(1.dp, accentColor, CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Edit,
+                contentDescription = "Edit profile photo",
+                tint = accentColor,
+                modifier = Modifier.size(12.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProfileAvatarEditorDialog(
+    hasLocalPhoto: Boolean,
+    onChoosePhoto: () -> Unit,
+    onRemovePhoto: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalDynamicPalette.current
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlass(
+                    shape = RoundedCornerShape(24.dp),
+                    tintColor = LowKeyColors.Obsidian,
+                    tintAlpha = 0.94f
+                )
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Profile Photo",
+                style = MaterialTheme.typography.headlineMedium,
+                color = LowKeyColors.InkPrimary
+            )
+            Text(
+                text = "Choose a square avatar saved securely inside app storage.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = LowKeyColors.InkSecondary
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlassPill(isSelected = true, accentColor = palette.tertiaryAccent)
+                    .tactileClickable(onClick = onChoosePhoto)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, tint = LowKeyColors.InkPrimary, modifier = Modifier.size(20.dp))
+                Text("Choose photo", style = MaterialTheme.typography.titleSmall, color = LowKeyColors.InkPrimary)
+            }
+
+            if (hasLocalPhoto) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlassPill(isSelected = true, accentColor = LowKeyColors.CrimsonGlow)
+                        .tactileClickable(onClick = onRemovePhoto)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = LowKeyColors.CrimsonGlow, modifier = Modifier.size(20.dp))
+                    Text("Remove photo", style = MaterialTheme.typography.titleSmall, color = LowKeyColors.CrimsonGlow)
+                }
+            }
+        }
     }
 }
 
@@ -557,6 +737,7 @@ private fun StreamingQualitySubpage(
 @Composable
 private fun EqualizerAndAudioEffectsSubpage(
     eqState: EqState,
+    spatializerStatus: SpatializerStatus,
     onBack: () -> Unit,
     onToggleEqEnabled: (Boolean) -> Unit,
     onSelectPreset: (EqualizerPreset) -> Unit,
@@ -584,6 +765,7 @@ private fun EqualizerAndAudioEffectsSubpage(
         item {
             EqualizerAndEffectsContent(
                 eqState = eqState,
+                spatializerStatus = spatializerStatus,
                 onToggleEqEnabled = onToggleEqEnabled,
                 onSelectPreset = onSelectPreset,
                 onUpdateBand = onUpdateBand,
@@ -600,7 +782,9 @@ private fun EqualizerAndAudioEffectsSubpage(
 private fun AppearanceVisualsSubpage(
     settings: com.lowkey.music.data.local.prefs.AudioSettings,
     onBack: () -> Unit,
-    onPureAmoledChange: (Boolean) -> Unit,
+    onDarkModeChange: (Boolean) -> Unit,
+    onLiquidGlassChange: (Boolean) -> Unit,
+    onSelectTheme: (AppTheme) -> Unit,
     onGlassBlurChange: (Float) -> Unit,
     bottomContentPadding: Dp
 ) {
@@ -617,80 +801,171 @@ private fun AppearanceVisualsSubpage(
         }
 
         item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .liquidGlass(
-                        shape = RoundedCornerShape(22.dp),
-                        tintColor = palette.primaryGlow,
-                        tintAlpha = 0.24f
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Surface Render Mode",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = LowKeyColors.InkPrimary
+                )
+                ToggleGlassRow(
+                    title = "Luminous Liquid Glass",
+                    subtitle = "Frosted real-time backdrop blur, luminous sheen & specular rim borders",
+                    checked = settings.isLiquidGlassEnabled,
+                    accent = palette.tertiaryAccent,
+                    onCheckedChange = onLiquidGlassChange
+                )
+                ToggleGlassRow(
+                    title = "Dark Mode",
+                    subtitle = "Crisp opaque OLED dark surfaces with zero blur or glass shaders",
+                    checked = settings.isDarkModeEnabled,
+                    accent = palette.primaryGlow,
+                    onCheckedChange = onDarkModeChange
+                )
+            }
+        }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Theme Style",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = LowKeyColors.InkPrimary
+                )
+                AppTheme.entries.forEach { theme ->
+                    ThemePreviewOptionCard(
+                        theme = theme,
+                        isSelected = settings.activeTheme == theme,
+                        onClick = { onSelectTheme(theme) }
                     )
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                }
+            }
+        }
+
+        if (settings.isLiquidGlassEnabled) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlass(shape = RoundedCornerShape(20.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Liquid Glass Backdrop Blur", style = MaterialTheme.typography.titleMedium, color = LowKeyColors.InkPrimary)
+                        Text(
+                            text = "${(settings.glassBlurIntensity * 100).roundToInt()}%",
+                            style = LowKeyTextStyles.TabularTimer,
+                            color = palette.tertiaryAccent
+                        )
+                    }
                     Text(
-                        text = "Luminous Liquid Glass",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = LowKeyColors.InkPrimary
-                    )
-                    Text(
-                        text = "Real-time RenderEffect backdrop blur, translucent tinted capsules, specular white borders, and dynamic Palette ambient canvas active app-wide.",
+                        text = "Adjust real-time optical blur across floating glass capsules & surfaces",
                         style = MaterialTheme.typography.bodyMedium,
                         color = LowKeyColors.InkSecondary
                     )
+                    Slider(
+                        value = settings.glassBlurIntensity,
+                        onValueChange = onGlassBlurChange,
+                        valueRange = 0.25f..1.5f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = palette.tertiaryAccent
+                        )
+                    )
                 }
-                Spacer(modifier = Modifier.width(10.dp))
-                Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = palette.tertiaryAccent)
             }
         }
+    }
+}
 
-        item {
-            ToggleGlassRow(
-                title = "Pure Dark AMOLED",
-                subtitle = "True #000000 OLED canvas with ultra-deep contrast",
-                checked = settings.pureAmoledMode,
-                accent = palette.tertiaryAccent,
-                onCheckedChange = onPureAmoledChange
+@Composable
+private fun ThemePreviewOptionCard(
+    theme: AppTheme,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    val previewBrush = when (theme) {
+        AppTheme.GTA_VI -> Brush.linearGradient(
+            listOf(ViceNeonColors.TwilightBase, ViceNeonColors.SunsetMagenta, ViceNeonColors.MiamiCoral, ViceNeonColors.PalmCyan)
+        )
+        AppTheme.LIQUID_GLASS -> Brush.linearGradient(
+            listOf(LowKeyColors.Obsidian, LowKeyColors.CrimsonGlow.copy(alpha = 0.7f), LowKeyColors.OpusTeal.copy(alpha = 0.7f))
+        )
+        AppTheme.DEFAULT -> Brush.linearGradient(
+            listOf(LowKeyColors.PureAmoledBlack, LowKeyColors.OpaqueDarkElevated, LowKeyColors.OpaqueDarkBorder)
+        )
+    }
+    val accent = when (theme) {
+        AppTheme.GTA_VI -> ViceNeonColors.PalmCyan
+        AppTheme.LIQUID_GLASS -> LowKeyColors.OpusTeal
+        AppTheme.DEFAULT -> LowKeyColors.CrimsonGlow
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .liquidGlass(
+                shape = RoundedCornerShape(20.dp),
+                tintColor = if (isSelected) accent else LowKeyColors.GlassTintDark,
+                tintAlpha = if (isSelected) 0.22f else 0.44f
+            )
+            .tactileClickable(onClick = onClick)
+            .padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Live mini preview card
+        Box(
+            modifier = Modifier
+                .size(width = 62.dp, height = 46.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(previewBrush)
+                .border(
+                    width = if (isSelected) 1.5.dp else 1.dp,
+                    color = if (isSelected) accent else Color.White.copy(alpha = 0.22f),
+                    shape = RoundedCornerShape(12.dp)
+                )
+                .padding(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(14.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(
+                        if (theme == AppTheme.GTA_VI) ViceNeonColors.DuskSurface.copy(alpha = 0.88f)
+                        else Color.Black.copy(alpha = 0.55f)
+                    )
             )
         }
 
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .liquidGlass(shape = RoundedCornerShape(20.dp))
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Liquid Glass Backdrop Blur", style = MaterialTheme.typography.titleMedium, color = LowKeyColors.InkPrimary)
-                    Text(
-                        text = "${(settings.glassBlurIntensity * 100).roundToInt()}%",
-                        style = LowKeyTextStyles.TabularTimer,
-                        color = palette.tertiaryAccent
-                    )
-                }
-                Text(
-                    text = "Adjust real-time optical blur across floating glass capsules & surfaces",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = LowKeyColors.InkSecondary
-                )
-                Slider(
-                    value = settings.glassBlurIntensity,
-                    onValueChange = onGlassBlurChange,
-                    valueRange = 0.25f..1.5f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = palette.tertiaryAccent
-                    )
-                )
-            }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = theme.label,
+                style = MaterialTheme.typography.titleMedium,
+                color = LowKeyColors.InkPrimary
+            )
+            Text(
+                text = theme.subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = LowKeyColors.InkSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (isSelected) {
+            Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = "Selected theme",
+                tint = accent,
+                modifier = Modifier.size(22.dp)
+            )
         }
     }
 }
@@ -807,14 +1082,14 @@ private fun AboutSubpage(
                     modifier = Modifier
                         .fillMaxWidth()
                         .liquidGlass(shape = RoundedCornerShape(20.dp))
-                        .tactileClickable { openUrl("https://github.com/Sahil07ii") }
+                        .tactileClickable { openUrl("https://github.com/balram6266") }
                         .padding(horizontal = 16.dp, vertical = 15.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("GitHub", style = MaterialTheme.typography.titleMedium, color = LowKeyColors.InkPrimary)
-                        Text("https://github.com/Sahil07ii", style = MaterialTheme.typography.bodyMedium, color = palette.tertiaryAccent)
+                        Text("https://github.com/balram6266", style = MaterialTheme.typography.bodyMedium, color = palette.tertiaryAccent)
                     }
                     Icon(Icons.Rounded.OpenInNew, contentDescription = "Open GitHub", tint = LowKeyColors.InkSecondary, modifier = Modifier.size(18.dp))
                 }

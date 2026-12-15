@@ -24,6 +24,15 @@ class AudioFormatMonitor @Inject constructor() {
     val formatInfo: StateFlow<AudioStreamFormatInfo> = _formatInfo.asStateFlow()
 
     private val resolvedStreams = ConcurrentHashMap<String, StreamSource>()
+    private val localSourceHints = ConcurrentHashMap<String, Pair<String?, String?>>()
+
+    fun registerLocalSource(trackId: String, contentUri: String?, localFilePath: String?) {
+        if (!contentUri.isNullOrBlank() || !localFilePath.isNullOrBlank()) {
+            localSourceHints[trackId] = contentUri to localFilePath
+        }
+    }
+
+    fun getLocalSourceHint(trackId: String): Pair<String?, String?>? = localSourceHints[trackId]
 
     @Volatile
     var activeTrackId: String? = null

@@ -114,10 +114,15 @@ class LowKeyPlaybackService : MediaSessionService() {
                 val trackId = uri.lastPathSegment.orEmpty()
                 val (resolved, isLocal, cacheTierKey) = runBlocking(Dispatchers.IO) {
                     runCatching {
-                        val localPath = lowKeyDao.getTrackById(trackId)?.localFilePath
-                        val localUri = resolvePlayableLocalUri(localPath)
+                        val dbTrack = lowKeyDao.getTrackById(trackId)
+                        val hint = audioFormatMonitor.getLocalSourceHint(trackId)
+                        val queryLocalUri = uri.getQueryParameter("localUri")
+                        val candidateContent = dbTrack?.contentUri ?: hint?.first ?: queryLocalUri?.takeIf { it.startsWith("content://") }
+                        val candidatePath = dbTrack?.localFilePath ?: hint?.second ?: queryLocalUri?.takeIf { !it.startsWith("content://") }
+                        val localUri = resolvePlayableLocalUri(candidateContent)
+                            ?: resolvePlayableLocalUri(candidatePath)
                         if (localUri != null) {
-                            val localSource = probeLocalAudioFormat(localUri, localPath)
+                            val localSource = probeLocalAudioFormat(localUri, candidatePath ?: candidateContent)
                             audioFormatMonitor.recordResolvedStream(trackId, localSource)
                             Triple(localUri, true, "OFFLINE")
                         } else {
@@ -197,6 +202,7 @@ class LowKeyPlaybackService : MediaSessionService() {
         val isOpus = mime.contains("opus", true) || mime.contains("webm", true)
         val codecTag = when {
             mime.contains("flac", true) -> "FLAC"
+            mime.contains("mpeg", true) || mime.contains("mp3", true) -> "MP3"
             isOpus -> "OPUS"
             else -> "AAC"
         }
@@ -277,6 +283,11 @@ class LowKeyPlaybackService : MediaSessionService() {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val trackId = mediaItem?.mediaId ?: return
             audioFormatMonitor.onActiveTrackChanged(trackId)
+            val sessionId = exoPlayer?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
+            if (sessionId != C.AUDIO_SESSION_ID_UNSET) {
+                audioEffectsController.attachToSession(sessionId)
+                audioEffectsController.reapplyToCurrentSession()
+            }
             serviceScope.launch(Dispatchers.IO) {
                 lowKeyDao.recordPlay(trackId)
             }
@@ -360,7 +371,13 @@ class LowKeyPlaybackService : MediaSessionService() {
         const val SCHEME_LOWKEY = "lowkey"
         const val HOST_TRACK = "track"
 
-        fun buildTrackUri(trackId: String): Uri = Uri.parse("$SCHEME_LOWKEY://$HOST_TRACK/$trackId")
+        fun buildTrackUri(trackId: String, localUri: String? = null): Uri {
+            val builder = Uri.parse("$SCHEME_LOWKEY://$HOST_TRACK/$trackId").buildUpon()
+            if (!localUri.isNullOrBlank()) {
+                builder.appendQueryParameter("localUri", localUri)
+            }
+            return builder.build()
+        }
 
         fun TrackToMediaItem(
             id: String,
@@ -370,16 +387,23 @@ class LowKeyPlaybackService : MediaSessionService() {
             album: String?,
             artworkUrl: String?,
             durationMs: Long,
-            badge: String
+            badge: String,
+            contentUri: String? = null,
+            localFilePath: String? = null,
+            genre: String? = null
         ): MediaItem {
             val extras = Bundle().apply {
                 putString("badge", badge)
                 putLong("durationMs", durationMs)
                 if (!artistId.isNullOrBlank()) putString("artistId", artistId)
+                if (!contentUri.isNullOrBlank()) putString("contentUri", contentUri)
+                if (!localFilePath.isNullOrBlank()) putString("localFilePath", localFilePath)
+                if (!genre.isNullOrBlank()) putString("genre", genre)
             }
+            val localHint = contentUri?.takeIf { it.isNotBlank() } ?: localFilePath?.takeIf { it.isNotBlank() }
             return MediaItem.Builder()
                 .setMediaId(id)
-                .setUri(buildTrackUri(id))
+                .setUri(buildTrackUri(id, localHint))
                 .setMediaMetadata(
                     androidx.media3.common.MediaMetadata.Builder()
                         .setTitle(title)

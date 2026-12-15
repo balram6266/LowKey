@@ -18,6 +18,8 @@ import com.lowkey.music.domain.model.SyncedLyrics
 import com.lowkey.music.domain.model.Track
 import com.lowkey.music.player.PlaybackState
 import com.lowkey.music.player.PlayerController
+import com.lowkey.music.player.dsp.AudioEffectsController
+import com.lowkey.music.player.dsp.SpatializerStatus
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -39,12 +41,14 @@ class NowPlayingViewModel @Inject constructor(
     private val youTubeMusicRepository: YouTubeMusicRepository,
     private val downloadManager: TrackDownloadManager,
     private val preferencesRepository: UserPreferencesRepository,
-    private val lowKeyDao: LowKeyDao
+    private val lowKeyDao: LowKeyDao,
+    private val audioEffectsController: AudioEffectsController
 ) : ViewModel() {
 
     val playbackState: StateFlow<PlaybackState> = playerController.state
     val positionMs: StateFlow<Long> = playerController.positionMs
     val downloadsState: StateFlow<Map<String, DownloadProgress>> = downloadManager.downloads
+    val spatializerStatus: StateFlow<SpatializerStatus> = audioEffectsController.spatializerStatus
 
     val eqState: StateFlow<EqState> = preferencesRepository.eqState
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), EqState())

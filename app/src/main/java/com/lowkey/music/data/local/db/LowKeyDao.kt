@@ -34,12 +34,15 @@ interface LowKeyDao {
     suspend fun setLiked(trackId: String, liked: Boolean, timestamp: Long = System.currentTimeMillis())
 
     @Query(
-        "UPDATE tracks SET isDownloaded = :downloaded, localFilePath = :localPath, updatedAt = :timestamp WHERE id = :trackId"
+        "UPDATE tracks SET isDownloaded = :downloaded, localFilePath = :localPath, contentUri = :contentUri, durationMs = CASE WHEN :durationMs > 0 THEN :durationMs ELSE durationMs END, genre = COALESCE(:genre, genre), updatedAt = :timestamp WHERE id = :trackId"
     )
     suspend fun setDownloaded(
         trackId: String,
         downloaded: Boolean,
         localPath: String?,
+        contentUri: String? = null,
+        durationMs: Long = 0L,
+        genre: String? = null,
         timestamp: Long = System.currentTimeMillis()
     )
 

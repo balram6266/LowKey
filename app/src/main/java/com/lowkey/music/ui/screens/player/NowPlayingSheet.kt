@@ -302,6 +302,7 @@ fun NowPlayingFullScreen(
     val isDownloaded by viewModel.isCurrentTrackDownloaded.collectAsStateWithLifecycle()
     val downloads by viewModel.downloadsState.collectAsStateWithLifecycle()
     val eqState by viewModel.eqState.collectAsStateWithLifecycle()
+    val spatializerStatus by viewModel.spatializerStatus.collectAsStateWithLifecycle()
     val audioSettings by viewModel.audioSettings.collectAsStateWithLifecycle()
 
     val track = playback.currentTrack ?: return
@@ -763,6 +764,7 @@ fun NowPlayingFullScreen(
     if (showEqualizerSheet) {
         EqualizerSheet(
             eqState = eqState,
+            spatializerStatus = spatializerStatus,
             onDismiss = { onSetShowEqualizerSheet(false) },
             onToggleEqEnabled = viewModel::setEqEnabled,
             onSelectPreset = viewModel::selectEqPreset,

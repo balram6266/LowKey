@@ -1,12 +1,16 @@
 package com.lowkey.music.ui.screens.profile
 
+import android.net.Uri
 import android.webkit.CookieManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lowkey.music.data.local.prefs.AudioSettings
+import com.lowkey.music.data.local.prefs.LocalProfilePhoto
 import com.lowkey.music.data.local.prefs.UserPreferencesRepository
+import com.lowkey.music.data.repository.ProfileAvatarManager
 import com.lowkey.music.data.repository.TrackDownloadManager
 import com.lowkey.music.data.repository.YouTubeMusicRepository
+import com.lowkey.music.domain.model.AppTheme
 import com.lowkey.music.domain.model.AudioQualityTier
 import com.lowkey.music.domain.model.Track
 import com.lowkey.music.domain.model.YtMusicAccount
@@ -31,7 +35,8 @@ enum class ProfileSubpage {
 class ProfileViewModel @Inject constructor(
     private val repository: YouTubeMusicRepository,
     private val preferencesRepository: UserPreferencesRepository,
-    private val downloadManager: TrackDownloadManager
+    private val downloadManager: TrackDownloadManager,
+    private val profileAvatarManager: ProfileAvatarManager
 ) : ViewModel() {
 
     val account: StateFlow<YtMusicAccount> = preferencesRepository.ytMusicAccount
@@ -39,6 +44,9 @@ class ProfileViewModel @Inject constructor(
 
     val audioSettings: StateFlow<AudioSettings> = preferencesRepository.audioSettings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AudioSettings())
+
+    val localProfilePhoto: StateFlow<LocalProfilePhoto> = preferencesRepository.localProfilePhoto
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LocalProfilePhoto())
 
     val downloadedTracks: StateFlow<List<Track>> = repository.downloadedTracks
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -79,7 +87,31 @@ class ProfileViewModel @Inject constructor(
     }
 
     fun setPureAmoledMode(enabled: Boolean) {
-        viewModelScope.launch { preferencesRepository.setPureAmoledMode(enabled) }
+        setDarkModeEnabled(enabled)
+    }
+
+    fun setDarkModeEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setDarkModeEnabled(enabled) }
+    }
+
+    fun setLiquidGlassEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setLiquidGlassEnabled(enabled) }
+    }
+
+    fun setActiveTheme(theme: AppTheme) {
+        viewModelScope.launch { preferencesRepository.setActiveTheme(theme) }
+    }
+
+    fun saveProfilePhoto(uri: Uri) {
+        viewModelScope.launch {
+            profileAvatarManager.saveProfilePhoto(uri)
+        }
+    }
+
+    fun removeProfilePhoto() {
+        viewModelScope.launch {
+            profileAvatarManager.removeProfilePhoto()
+        }
     }
 
     fun setWifiQuality(tier: AudioQualityTier) {

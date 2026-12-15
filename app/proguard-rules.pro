@@ -31,3 +31,6 @@
 
 # Keep Serializable models
 -keep @kotlinx.serialization.Serializable class com.lowkey.music.** { *; }
+
+# Keep WorkManager update worker & Hilt entry point
+-keep class com.lowkey.music.data.remote.update.UpdateCheckWorker* { *; }

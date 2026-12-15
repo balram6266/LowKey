@@ -5,6 +5,8 @@ import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -100,6 +102,8 @@ fun LibraryScreen(
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
     val likedTracks by viewModel.likedTracks.collectAsStateWithLifecycle()
     val downloadedTracks by viewModel.downloadedTracks.collectAsStateWithLifecycle()
+    val offlineTracks by viewModel.offlineTracks.collectAsStateWithLifecycle()
+    val hasLocalAudioPermission by viewModel.hasLocalAudioPermission.collectAsStateWithLifecycle()
     val historyTracks by viewModel.historyTracks.collectAsStateWithLifecycle()
     val favoriteArtists by viewModel.favoriteArtists.collectAsStateWithLifecycle()
     val audioSettings by viewModel.audioSettings.collectAsStateWithLifecycle()
@@ -115,6 +119,14 @@ fun LibraryScreen(
     var showCreatePlaylist by remember { mutableStateOf(false) }
     var pendingDeleteTrack by remember { mutableStateOf<Track?>(null) }
     var showDeleteAllDownloadsDialog by remember { mutableStateOf(false) }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.refreshLocalAudioLibrary()
+        }
+    }
 
     val derivedArtists = remember(likedTracks, historyTracks) {
         (likedTracks + historyTracks)
@@ -535,12 +547,12 @@ fun LibraryScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Device Storage",
+                                    text = "Offline Music Library",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = LowKeyColors.InkPrimary
                                 )
                                 Text(
-                                    text = "${downloadedTracks.size} saved • ${TrackDownloadManager.formatBytes(usedStorageBytes)} used",
+                                    text = "${offlineTracks.size} offline (${downloadedTracks.size} downloaded) • ${TrackDownloadManager.formatBytes(usedStorageBytes)}",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = LowKeyColors.InkSecondary
                                 )
@@ -579,19 +591,66 @@ fun LibraryScreen(
                         }
                     }
 
-                    if (downloadedTracks.isEmpty()) {
-                        item { EmptyLibraryNote("Tap Download on any track to save it to device storage.") }
+                    if (!hasLocalAudioPermission) {
+                        item(key = "scan_local_audio_prompt") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                                    .liquidGlass(
+                                        shape = RoundedCornerShape(18.dp),
+                                        tintColor = LowKeyColors.OpusTeal,
+                                        tintAlpha = 0.16f
+                                    )
+                                    .tactileClickable {
+                                        audioPermissionLauncher.launch(viewModel.requiredLocalAudioPermission())
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Include Device Audio Files",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = LowKeyColors.InkPrimary
+                                    )
+                                    Text(
+                                        text = "Scan Music & local audio folders for offline playback",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = LowKeyColors.InkSecondary
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .liquidGlassPill(isSelected = true, accentColor = LowKeyColors.OpusTeal)
+                                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "Scan",
+                                        style = LowKeyTextStyles.TabularBadge,
+                                        color = LowKeyColors.InkPrimary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (offlineTracks.isEmpty()) {
+                        item { EmptyLibraryNote("Tap Download on any track or scan device music to listen offline with zero internet.") }
                     } else {
-                        items(downloadedTracks, key = { it.id }) { track ->
+                        items(offlineTracks, key = { it.id }) { track ->
+                            val isLocalScanned = track.id.startsWith("local_ms_")
                             TrackRowItem(
                                 track = track,
                                 isCurrent = track.id == playback.currentTrack?.id,
                                 isPlaying = playback.isPlaying,
-                                onClick = { viewModel.playTrack(track, downloadedTracks) },
+                                onClick = { viewModel.playTrack(track, offlineTracks) },
                                 downloadProgress = downloads[track.id],
                                 isDownloaded = true,
-                                showDeleteWhenDownloaded = true,
-                                onDownloadClick = { pendingDeleteTrack = track },
+                                showDeleteWhenDownloaded = !isLocalScanned,
+                                onDownloadClick = if (isLocalScanned) null else ({ pendingDeleteTrack = track }),
                                 onArtistClick = { t ->
                                     onOpenArtist(ArtistTarget(t.artistId, t.artist, t.artworkUrl))
                                 },

@@ -1,6 +1,7 @@
 package com.lowkey.music
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -36,6 +37,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,12 +51,16 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lowkey.music.BuildConfig
+import com.lowkey.music.data.remote.update.AppUpdateState
+import com.lowkey.music.data.remote.update.UpdateCheckWorker
 import com.lowkey.music.domain.model.ArtistTarget
 import com.lowkey.music.domain.model.PlaylistSummary
 import com.lowkey.music.domain.model.Track
 import com.lowkey.music.jam.JamRole
 import com.lowkey.music.ui.components.AppUpdateDialog
 import com.lowkey.music.ui.components.AppUpdateViewModel
+import com.lowkey.music.ui.components.WhatsNewDialog
 import com.lowkey.music.ui.screens.artist.ArtistProfileScreen
 import com.lowkey.music.ui.screens.home.HomeScreen
 import com.lowkey.music.ui.screens.home.HomeViewModel
@@ -82,7 +88,9 @@ import com.lowkey.music.ui.theme.liquidGlassBackdropSource
 import com.lowkey.music.ui.theme.liquidGlassPill
 import com.lowkey.music.ui.theme.rememberLiquidGlassBackdropState
 import com.lowkey.music.ui.theme.tactileClickable
+import com.lowkey.music.ui.theme.viceHorizonWash
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.flow.MutableStateFlow
 
 private enum class LowKeyRoute(val label: String, val icon: ImageVector) {
     HOME("Home", Icons.Rounded.Home),
@@ -94,9 +102,15 @@ private enum class LowKeyRoute(val label: String, val icon: ImageVector) {
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
 
-    private val notificationPermissionLauncher = registerForActivityResult(
+    private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { }
+    ) { granted ->
+        if (granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            UpdateCheckWorker.triggerImmediateCheck(this)
+        }
+    }
+
+    private val openUpdateFromNotificationFlow = MutableStateFlow(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -109,14 +123,36 @@ class MainActivity : ComponentActivity() {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
             ) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                permissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+        }
+
+        if (intent?.getBooleanExtra(UpdateCheckWorker.EXTRA_OPEN_UPDATE_DIALOG, false) == true) {
+            openUpdateFromNotificationFlow.value = true
         }
 
         enableHighestRefreshRate()
 
         setContent {
-            LowKeyRootApp()
+            val openUpdateSignal by openUpdateFromNotificationFlow.collectAsStateWithLifecycle()
+            LowKeyRootApp(
+                openUpdateFromNotification = openUpdateSignal,
+                onConsumedUpdateNotification = { openUpdateFromNotificationFlow.value = false }
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(UpdateCheckWorker.EXTRA_OPEN_UPDATE_DIALOG, false)) {
+            openUpdateFromNotificationFlow.value = true
         }
     }
 
@@ -142,20 +178,32 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun LowKeyRootApp() {
+private fun LowKeyRootApp(
+    openUpdateFromNotification: Boolean = false,
+    onConsumedUpdateNotification: () -> Unit = {}
+) {
     val homeViewModel: HomeViewModel = hiltViewModel()
     val nowPlayingViewModel: NowPlayingViewModel = hiltViewModel()
     val libraryViewModel: LibraryViewModel = hiltViewModel()
     val jamViewModel: JamViewModel = hiltViewModel()
     val appUpdateViewModel: AppUpdateViewModel = hiltViewModel()
 
+    LaunchedEffect(openUpdateFromNotification) {
+        if (openUpdateFromNotification) {
+            appUpdateViewModel.openFromNotification()
+            onConsumedUpdateNotification()
+        }
+    }
+
     val playback by nowPlayingViewModel.playbackState.collectAsStateWithLifecycle()
     val eqState by nowPlayingViewModel.eqState.collectAsStateWithLifecycle()
+    val spatializerStatus by nowPlayingViewModel.spatializerStatus.collectAsStateWithLifecycle()
     val audioSettings by libraryViewModel.audioSettings.collectAsStateWithLifecycle()
     val userPlaylists by libraryViewModel.playlists.collectAsStateWithLifecycle()
     val homeUiState by homeViewModel.uiState.collectAsStateWithLifecycle()
     val jamState by jamViewModel.jamState.collectAsStateWithLifecycle()
     val updateState by appUpdateViewModel.updateState.collectAsStateWithLifecycle()
+    val whatsNewNotes by appUpdateViewModel.whatsNewNotes.collectAsStateWithLifecycle()
 
     val navBackStack = remember { mutableStateListOf(LowKeyRoute.HOME) }
     val currentRoute = navBackStack.last()
@@ -234,6 +282,9 @@ private fun LowKeyRootApp() {
         dynamicPalette = playback.dynamicPalette,
         glassBlurIntensity = audioSettings.glassBlurIntensity,
         pureAmoledMode = audioSettings.pureAmoledMode,
+        isDarkModeEnabled = audioSettings.isDarkModeEnabled,
+        isLiquidGlassEnabled = audioSettings.isLiquidGlassEnabled,
+        activeTheme = audioSettings.activeTheme,
         backdropBlurState = backdropState
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -268,6 +319,7 @@ private fun LowKeyRootApp() {
                                 onBack = { activeArtist = null },
                                 onOpenAlbum = { album -> activePlaylist = album },
                                 onAddToPlaylist = { track -> addToPlaylistTrack = track },
+                                onOpenArtist = openArtistProfile,
                                 bottomContentPadding = bottomPadding
                             )
                         }
@@ -405,6 +457,7 @@ private fun LowKeyRootApp() {
             if (showEqualizerSheet && !isPlayerExpanded) {
                 EqualizerSheet(
                     eqState = eqState,
+                    spatializerStatus = spatializerStatus,
                     onDismiss = { showEqualizerSheet = false },
                     onToggleEqEnabled = nowPlayingViewModel::setEqEnabled,
                     onSelectPreset = nowPlayingViewModel::selectEqPreset,
@@ -435,9 +488,18 @@ private fun LowKeyRootApp() {
             AppUpdateDialog(
                 state = updateState,
                 onCancel = appUpdateViewModel::dismiss,
+                onLater = appUpdateViewModel::dismissForLater,
                 onUpdate = appUpdateViewModel::startDownload,
                 onInstallApk = appUpdateViewModel::installApk
             )
+
+            if (whatsNewNotes != null && updateState is AppUpdateState.Idle) {
+                WhatsNewDialog(
+                    versionName = BuildConfig.VERSION_NAME,
+                    releaseNotes = whatsNewNotes.orEmpty(),
+                    onDismiss = appUpdateViewModel::acknowledgeWhatsNew
+                )
+            }
         }
     }
 }
@@ -471,10 +533,12 @@ private fun FloatingLiquidNavBar(
                     modifier = Modifier
                         .then(
                             if (selected) {
-                                Modifier.liquidGlassPill(
-                                    isSelected = true,
-                                    accentColor = palette.tertiaryAccent
-                                )
+                                Modifier
+                                    .liquidGlassPill(
+                                        isSelected = true,
+                                        accentColor = palette.tertiaryAccent
+                                    )
+                                    .viceHorizonWash(alpha = 0.42f)
                             } else Modifier
                         )
                         .tactileClickable(pressedScale = 0.93f) { onSelectRoute(route) }

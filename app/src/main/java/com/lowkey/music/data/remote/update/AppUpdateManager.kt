@@ -1,12 +1,19 @@
 package com.lowkey.music.data.remote.update
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.lowkey.music.BuildConfig
+import com.lowkey.music.R
+import com.lowkey.music.data.local.prefs.UserPreferencesRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -16,6 +23,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -28,6 +36,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -36,11 +45,13 @@ data class AppUpdateInfo(
     val tagName: String,
     val title: String,
     val releaseNotes: String,
-    val apkDownloadUrl: String,
+    val apkDownloadUrl: String?,
     val apkName: String,
     val apkSizeBytes: Long,
     val htmlUrl: String
-)
+) {
+    val hasApkAsset: Boolean get() = !apkDownloadUrl.isNullOrBlank()
+}
 
 sealed interface AppUpdateState {
     data object Idle : AppUpdateState
@@ -56,38 +67,77 @@ sealed interface AppUpdateState {
 class AppUpdateManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val okHttpClient: OkHttpClient,
-    private val json: Json
+    private val json: Json,
+    private val preferencesRepository: UserPreferencesRepository
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
     val state: StateFlow<AppUpdateState> = _state.asStateFlow()
 
+    private val _whatsNewNotes = MutableStateFlow<String?>(null)
+    val whatsNewNotes: StateFlow<String?> = _whatsNewNotes.asStateFlow()
+
     private var hasAutoChecked = false
+    private var hasCheckedWhatsNew = false
     private var downloadJob: Job? = null
 
-    fun checkForUpdate(manual: Boolean = false) {
-        if (!manual && hasAutoChecked) return
-        if (!manual) hasAutoChecked = true
+    fun checkWhatsNewOnLaunch() {
+        if (hasCheckedWhatsNew) return
+        hasCheckedWhatsNew = true
+        scope.launch {
+            val lastSeenCode = runCatching { preferencesRepository.lastSeenVersionCode.first() }.getOrDefault(0)
+            if (BuildConfig.VERSION_CODE > lastSeenCode) {
+                val remoteBody = runCatching {
+                    fetchReleaseNotesForTag("v${BuildConfig.VERSION_NAME}")
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+                _whatsNewNotes.value = remoteBody ?: DEFAULT_WHATS_NEW_NOTES
+            }
+        }
+    }
+
+    fun acknowledgeWhatsNew() {
+        _whatsNewNotes.value = null
+        scope.launch {
+            preferencesRepository.setLastSeenVersionCode(BuildConfig.VERSION_CODE)
+        }
+    }
+
+    fun checkForUpdate(manual: Boolean = false, ignoreDismissed: Boolean = false) {
+        if (!manual && !ignoreDismissed && hasAutoChecked) return
+        if (!manual && !ignoreDismissed) hasAutoChecked = true
         if (_state.value is AppUpdateState.Downloading || _state.value is AppUpdateState.Checking) return
 
         scope.launch {
-            if (manual) {
+            if (manual || ignoreDismissed) {
                 _state.value = AppUpdateState.Checking
             }
             val result = runCatching { fetchLatestRelease() }
             result.onSuccess { latest ->
                 if (latest != null && isNewerVersion(latest.versionName, BuildConfig.VERSION_NAME)) {
-                    _state.value = AppUpdateState.Available(latest)
+                    val lastNotified = runCatching { preferencesRepository.notifiedUpdateTag.first() }.getOrNull()
+                    if (lastNotified != latest.tagName) {
+                        if (UpdateCheckWorker.postUpdateNotification(context, latest)) {
+                            preferencesRepository.setNotifiedUpdateTag(latest.tagName)
+                        }
+                    }
+                    val dismissed = if (!manual && !ignoreDismissed) {
+                        runCatching { preferencesRepository.dismissedUpdateVersion.first() }.getOrNull()
+                    } else null
+                    if (dismissed == latest.tagName || dismissed == latest.versionName) {
+                        _state.value = AppUpdateState.Idle
+                    } else {
+                        _state.value = AppUpdateState.Available(latest)
+                    }
                 } else {
                     cleanupCachedApks()
-                    _state.value = if (manual) {
+                    _state.value = if (manual || ignoreDismissed) {
                         AppUpdateState.UpToDate(BuildConfig.VERSION_NAME)
                     } else {
                         AppUpdateState.Idle
                     }
                 }
             }.onFailure { err ->
-                _state.value = if (manual) {
+                _state.value = if (manual || ignoreDismissed) {
                     AppUpdateState.Error(
                         message = err.localizedMessage ?: "Unable to check GitHub Releases right now.",
                         fallbackUrl = RELEASES_PAGE_URL
@@ -99,24 +149,44 @@ class AppUpdateManager @Inject constructor(
         }
     }
 
+    suspend fun fetchLatestReleaseForWorker(): AppUpdateInfo? = withContext(Dispatchers.IO) {
+        fetchLatestRelease()
+    }
+
+    fun dismissForLater(info: AppUpdateInfo) {
+        scope.launch {
+            preferencesRepository.setDismissedUpdateVersion(info.tagName)
+        }
+        _state.value = AppUpdateState.Idle
+    }
+
     fun startUpdateDownload(info: AppUpdateInfo) {
+        val apkUrl = info.apkDownloadUrl
+        if (apkUrl.isNullOrBlank()) {
+            openUrlInBrowser(info.htmlUrl.ifBlank { RELEASES_PAGE_URL })
+            _state.value = AppUpdateState.Idle
+            return
+        }
+
         downloadJob?.cancel()
         downloadJob = scope.launch {
             _state.value = AppUpdateState.Downloading(info, 0f)
+            postProgressNotification(info, 0, indeterminate = true)
             try {
                 val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
                 val safeName = info.apkName.ifBlank { "LowKey-Music-v${info.versionName}.apk" }
                 val targetFile = File(updatesDir, safeName)
                 val tempFile = File(updatesDir, "$safeName.part")
 
-                if (targetFile.exists() && info.apkSizeBytes > 0L && targetFile.length() == info.apkSizeBytes) {
+                if (isValidApkFile(targetFile) && (info.apkSizeBytes <= 0L || targetFile.length() == info.apkSizeBytes)) {
+                    cancelProgressNotification()
                     _state.value = AppUpdateState.ReadyToInstall(info, targetFile)
                     withContext(Dispatchers.Main) { installApk(targetFile) }
                     return@launch
                 }
 
                 val request = Request.Builder()
-                    .url(info.apkDownloadUrl)
+                    .url(apkUrl)
                     .header("User-Agent", "LowKey-Music-Android/${BuildConfig.VERSION_NAME}")
                     .build()
 
@@ -128,6 +198,7 @@ class AppUpdateManager @Inject constructor(
                     val totalBytes = body.contentLength().takeIf { it > 0L } ?: info.apkSizeBytes
                     val buffer = ByteArray(16 * 1024)
                     var downloaded = 0L
+                    var lastNotifiedPct = -1
 
                     body.byteStream().use { input ->
                         FileOutputStream(tempFile).use { output ->
@@ -140,6 +211,11 @@ class AppUpdateManager @Inject constructor(
                                     (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
                                 } else 0f
                                 _state.value = AppUpdateState.Downloading(info, progress)
+                                val pct = (progress * 100).toInt().coerceIn(0, 100)
+                                if (pct != lastNotifiedPct && (pct % 5 == 0 || pct == 100)) {
+                                    lastNotifiedPct = pct
+                                    postProgressNotification(info, pct, indeterminate = totalBytes <= 0L)
+                                }
                             }
                         }
                     }
@@ -151,13 +227,21 @@ class AppUpdateManager @Inject constructor(
                     tempFile.delete()
                 }
 
+                if (!isValidApkFile(targetFile)) {
+                    runCatching { targetFile.delete() }
+                    throw IllegalStateException("Downloaded APK failed integrity verification.")
+                }
+
+                cancelProgressNotification()
                 _state.value = AppUpdateState.ReadyToInstall(info, targetFile)
                 withContext(Dispatchers.Main) {
                     installApk(targetFile)
                 }
             } catch (e: CancellationException) {
+                cancelProgressNotification()
                 throw e
             } catch (e: Exception) {
+                cancelProgressNotification()
                 _state.value = AppUpdateState.Error(
                     message = e.localizedMessage ?: "Failed to download update APK.",
                     fallbackUrl = info.htmlUrl
@@ -169,12 +253,13 @@ class AppUpdateManager @Inject constructor(
     fun cancelDownloadOrDismiss() {
         downloadJob?.cancel()
         downloadJob = null
+        cancelProgressNotification()
         _state.value = AppUpdateState.Idle
     }
 
     fun installApk(apkFile: File) {
-        if (!apkFile.exists()) {
-            _state.value = AppUpdateState.Error("Update file is missing. Please download again.", RELEASES_PAGE_URL)
+        if (!isValidApkFile(apkFile)) {
+            _state.value = AppUpdateState.Error("Update file is missing or invalid. Please download again.", RELEASES_PAGE_URL)
             return
         }
 
@@ -210,6 +295,55 @@ class AppUpdateManager @Inject constructor(
         }
     }
 
+    private fun openUrlInBrowser(url: String) {
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        }
+    }
+
+    private fun isValidApkFile(file: File): Boolean {
+        if (!file.exists() || file.length() < 100_000L) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val b0 = raf.read()
+                val b1 = raf.read()
+                b0 == 0x50 && b1 == 0x4B // 'PK' ZIP/APK magic bytes
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun postProgressNotification(info: AppUpdateInfo, progressPct: Int, indeterminate: Boolean) {
+        UpdateCheckWorker.ensureNotificationChannel(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        val builder = NotificationCompat.Builder(context, UpdateCheckWorker.CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Downloading LowKey ${info.tagName}")
+            .setContentText(if (indeterminate) "Downloading APK…" else "$progressPct% complete")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(100, progressPct, indeterminate)
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(DOWNLOAD_NOTIFICATION_ID, builder.build())
+        }
+    }
+
+    private fun cancelProgressNotification() {
+        runCatching {
+            NotificationManagerCompat.from(context).cancel(DOWNLOAD_NOTIFICATION_ID)
+        }
+    }
+
     private fun fetchLatestRelease(): AppUpdateInfo? {
         val request = Request.Builder()
             .url(LATEST_RELEASE_API_URL)
@@ -235,14 +369,13 @@ class AppUpdateManager @Inject constructor(
             val apkAsset = assets.firstOrNull { asset ->
                 val name = asset["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 name.endsWith(".apk", ignoreCase = true)
-            } ?: return null
+            }
 
-            val apkUrl = apkAsset["browser_download_url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            if (apkUrl.isBlank()) return null
-
-            val apkName = apkAsset["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val apkUrl = apkAsset?.get("browser_download_url")?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotBlank() }
+            val apkName = apkAsset?.get("name")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 .ifBlank { "LowKey-Music-v$cleanVersion.apk" }
-            val apkSize = apkAsset["size"]?.jsonPrimitive?.longOrNull ?: 0L
+            val apkSize = apkAsset?.get("size")?.jsonPrimitive?.longOrNull ?: 0L
 
             return AppUpdateInfo(
                 versionName = cleanVersion,
@@ -257,6 +390,21 @@ class AppUpdateManager @Inject constructor(
         }
     }
 
+    private fun fetchReleaseNotesForTag(tag: String): String? {
+        val request = Request.Builder()
+            .url("$TAG_RELEASE_API_URL_PREFIX$tag")
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "LowKey-Music-Android/${BuildConfig.VERSION_NAME}")
+            .build()
+
+        return okHttpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@use null
+            val raw = response.body?.string() ?: return@use null
+            val root = json.parseToJsonElement(raw).jsonObject
+            root["body"]?.jsonPrimitive?.contentOrNull?.trim()
+        }
+    }
+
     private fun cleanupCachedApks() {
         runCatching {
             val dir = File(context.cacheDir, "updates")
@@ -267,8 +415,19 @@ class AppUpdateManager @Inject constructor(
     }
 
     companion object {
-        const val RELEASES_PAGE_URL = "https://github.com/Sahil07ii/LowKey/releases"
-        private const val LATEST_RELEASE_API_URL = "https://api.github.com/repos/Sahil07ii/LowKey/releases/latest"
+        private const val DOWNLOAD_NOTIFICATION_ID = 7042
+        val RELEASES_PAGE_URL = "https://github.com/${BuildConfig.GITHUB_REPO}/releases"
+        private val LATEST_RELEASE_API_URL = "https://api.github.com/repos/${BuildConfig.GITHUB_REPO}/releases/latest"
+        private val TAG_RELEASE_API_URL_PREFIX = "https://api.github.com/repos/${BuildConfig.GITHUB_REPO}/releases/tags/"
+
+        private val DEFAULT_WHATS_NEW_NOTES = """
+            ### Highlights in v${BuildConfig.VERSION_NAME}
+            - Public Music Folder Downloads & Unified Offline Library: downloaded tracks save straight into Music/LowKey with embedded artwork & tags, merged with local device audio.
+            - Unified DSP & Spatializer Sync: 10-band EQ, Bass Boost, and Dolby Atmos stay active across both online streams and offline files.
+            - GTA 6 Vice Neon Theme & Exclusive Dark/Glass Toggles: switch between Luminous Liquid Glass, opaque Dark Mode, and animated Vice Neon aesthetics.
+            - Hi-Res Artist Profile: collapsible edge-to-edge hero banner, genre filters, expandable bio, and taste-ranked similar artists.
+            - Editable Profile Photo & Smart GitHub Auto-Updater: custom 512x512 avatar picker, 12-hour update checks, and sanitized changelogs.
+        """.trimIndent()
 
         fun isNewerVersion(remote: String, current: String): Boolean {
             val rParts = remote.substringBefore("-").split(".").map { it.toIntOrNull() ?: 0 }

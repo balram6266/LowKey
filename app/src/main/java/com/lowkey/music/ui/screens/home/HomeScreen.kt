@@ -77,6 +77,7 @@ import com.lowkey.music.ui.theme.LowKeyTextStyles
 import com.lowkey.music.ui.theme.liquidGlass
 import com.lowkey.music.ui.theme.liquidGlassPill
 import com.lowkey.music.ui.theme.tactileClickable
+import com.lowkey.music.ui.theme.viceHorizonWash
 import java.util.Calendar
 import kotlin.math.absoluteValue
 
@@ -189,7 +190,10 @@ fun HomeScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp),
+                        .padding(horizontal = 20.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .viceHorizonWash(alpha = 0.24f)
+                        .padding(vertical = 8.dp, horizontal = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {

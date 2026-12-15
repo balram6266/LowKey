@@ -731,24 +731,85 @@ class YouTubeMusicRepository @Inject constructor(
             val cleanName = artistName.split(",", "&", "•").firstOrNull()?.trim().orEmpty().ifBlank { artistName }
             val fallbackTracks = searchWithNewPipeFallback("$cleanName songs", SearchFilter.SONGS).tracks
             val merged = ((remote?.songs ?: emptyList()) + fallbackTracks).distinctBy { it.id }
+            val fallbackGenres = remote?.genres?.takeIf { it.isNotEmpty() }
+                ?: InnerTubeClient.inferGenres("$cleanName ${merged.joinToString(" ") { it.title }}")
+            val primaryGenre = fallbackGenres.firstOrNull() ?: "Pop"
+            val taggedSongs = merged.map { t ->
+                if (t.genre.isNullOrBlank()) t.copy(genre = InnerTubeClient.inferGenres(t.title).firstOrNull() ?: primaryGenre)
+                else t
+            }
             ArtistProfile(
                 id = remote?.id ?: artistId ?: "name:${cleanName.lowercase()}",
                 name = remote?.name ?: cleanName,
-                artworkUrl = remote?.artworkUrl ?: fallbackArtworkUrl ?: merged.firstOrNull()?.artworkUrl,
+                artworkUrl = remote?.artworkUrl ?: fallbackArtworkUrl ?: taggedSongs.firstOrNull()?.artworkUrl,
+                motionArtworkUrl = remote?.motionArtworkUrl,
                 subscribers = remote?.subscribers,
+                monthlyListeners = remote?.monthlyListeners ?: remote?.subscribers,
                 description = remote?.description,
-                songs = merged,
+                originInfo = remote?.originInfo,
+                genres = fallbackGenres,
+                songs = taggedSongs,
                 albums = remote?.albums.orEmpty(),
-                singles = remote?.singles.orEmpty()
+                singles = remote?.singles.orEmpty(),
+                similarArtists = remote?.similarArtists.orEmpty()
             )
         }
 
         val favKey = baseProfile.id
         val isFav = lowKeyDao.findFavoriteArtist(favKey, baseProfile.name) != null
+        val rankedSimilar = getRankedSimilarArtists(baseProfile)
         baseProfile.copy(
             artworkUrl = baseProfile.artworkUrl ?: fallbackArtworkUrl,
+            similarArtists = rankedSimilar,
             isFavorite = isFav
         )
+    }
+
+    suspend fun getRankedSimilarArtists(profile: ArtistProfile): List<ArtistSummary> = withContext(Dispatchers.IO) {
+        val cookie = preferencesRepository.ytMusicAccount.first().cookieHeader
+        val candidates = profile.similarArtists.toMutableList()
+        if (candidates.size < 6) {
+            val genreSeed = profile.genres.firstOrNull() ?: profile.name
+            val searched = runCatching {
+                innerTubeClient.search("$genreSeed artists", SearchFilter.ARTISTS, cookie).artists
+            }.getOrDefault(emptyList())
+            candidates += searched
+        }
+
+        val likedTracks = runCatching { lowKeyDao.observeLikedTracks().first() }.getOrDefault(emptyList())
+        val historyTracks = runCatching { lowKeyDao.observeListeningHistory(40).first() }.getOrDefault(emptyList())
+        val favArtists = runCatching { lowKeyDao.observeFavoriteArtists().first() }.getOrDefault(emptyList())
+
+        val userArtistCounts = (likedTracks + historyTracks)
+            .map { it.artist.lowercase() }
+            .groupingBy { it }
+            .eachCount()
+        val favNames = favArtists.map { it.name.lowercase() }.toSet()
+        val userGenreSet = (likedTracks + historyTracks)
+            .flatMap { InnerTubeClient.inferGenres("${it.title} ${it.album.orEmpty()} ${it.genre.orEmpty()}") }
+            .groupingBy { it }
+            .eachCount()
+
+        val profileGenreSet = profile.genres.map { it.lowercase() }.toSet()
+
+        candidates
+            .filter { !it.name.equals(profile.name, ignoreCase = true) && it.name.isNotBlank() }
+            .distinctBy { it.name.lowercase() }
+            .sortedByDescending { candidate ->
+                val lowerName = candidate.name.lowercase()
+                var score = 0
+                if (lowerName in favNames) score += 5
+                userArtistCounts.entries.forEach { (artist, count) ->
+                    if (artist.contains(lowerName) || lowerName.contains(artist)) score += (count * 2).coerceAtMost(8)
+                }
+                val candidateGenres = InnerTubeClient.inferGenres("${candidate.name} ${candidate.subscribers.orEmpty()}")
+                candidateGenres.forEach { g ->
+                    if (g.lowercase() in profileGenreSet) score += 3
+                    score += (userGenreSet[g] ?: 0).coerceAtMost(4)
+                }
+                score
+            }
+            .take(12)
     }
 
     fun observeIsFavoriteArtist(artistId: String?, artistName: String): Flow<Boolean> {

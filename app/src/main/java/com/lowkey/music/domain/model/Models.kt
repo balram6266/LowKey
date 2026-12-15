@@ -17,6 +17,9 @@ data class Track(
     val isLiked: Boolean = false,
     val isDownloaded: Boolean = false,
     val localFilePath: String? = null,
+    val contentUri: String? = null,
+    val genre: String? = null,
+    val releaseYear: Int? = null,
     val audioQualityBadge: String = "OPUS 251"
 )
 
@@ -62,13 +65,24 @@ data class ArtistProfile(
     val id: String,
     val name: String,
     val artworkUrl: String? = null,
+    val motionArtworkUrl: String? = null,
     val subscribers: String? = null,
+    val monthlyListeners: String? = null,
     val description: String? = null,
+    val originInfo: String? = null,
+    val genres: List<String> = emptyList(),
     val songs: List<Track> = emptyList(),
     val albums: List<AlbumSummary> = emptyList(),
     val singles: List<AlbumSummary> = emptyList(),
+    val similarArtists: List<ArtistSummary> = emptyList(),
     val isFavorite: Boolean = false
 )
+
+enum class AppTheme(val label: String, val subtitle: String) {
+    DEFAULT("Dark Mode", "Crisp opaque OLED dark surfaces with zero blur shaders"),
+    LIQUID_GLASS("Liquid Glass", "Luminous frosted glass capsules & dynamic ambient mesh"),
+    GTA_VI("GTA 6 Vice Neon", "Twilight plum-obsidian, sunset magenta & electric palm cyan")
+}
 
 data class FavoriteArtist(
     val id: String,

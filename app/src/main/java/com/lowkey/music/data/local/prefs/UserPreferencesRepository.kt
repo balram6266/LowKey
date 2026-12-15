@@ -6,8 +6,11 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.lowkey.music.domain.model.AppTheme
 import com.lowkey.music.domain.model.AudioQualityTier
 import com.lowkey.music.domain.model.DolbyAtmosMode
 import com.lowkey.music.domain.model.EqState
@@ -29,7 +32,15 @@ data class AudioSettings(
     val audioEnhancement: Boolean = true,
     val infiniteRadioEnabled: Boolean = true,
     val glassBlurIntensity: Float = 1.0f,
-    val pureAmoledMode: Boolean = false
+    val pureAmoledMode: Boolean = false,
+    val isDarkModeEnabled: Boolean = false,
+    val isLiquidGlassEnabled: Boolean = true,
+    val activeTheme: AppTheme = AppTheme.LIQUID_GLASS
+)
+
+data class LocalProfilePhoto(
+    val path: String? = null,
+    val updatedAtMs: Long = 0L
 )
 
 @Singleton
@@ -45,6 +56,16 @@ class UserPreferencesRepository @Inject constructor(
         val INFINITE_RADIO = booleanPreferencesKey("infinite_radio")
         val GLASS_BLUR = floatPreferencesKey("glass_blur")
         val PURE_AMOLED = booleanPreferencesKey("pure_amoled_mode")
+        val IS_DARK_MODE_ENABLED = booleanPreferencesKey("is_dark_mode_enabled")
+        val IS_LIQUID_GLASS_ENABLED = booleanPreferencesKey("is_liquid_glass_enabled")
+        val ACTIVE_THEME = stringPreferencesKey("active_theme")
+
+        val LOCAL_AVATAR_PATH = stringPreferencesKey("local_avatar_path")
+        val LOCAL_AVATAR_UPDATED_AT = longPreferencesKey("local_avatar_updated_at")
+
+        val DISMISSED_UPDATE_VERSION = stringPreferencesKey("dismissed_update_version")
+        val NOTIFIED_UPDATE_TAG = stringPreferencesKey("notified_update_tag")
+        val LAST_SEEN_VERSION_CODE = intPreferencesKey("last_seen_version_code")
 
         val EQ_ENABLED = booleanPreferencesKey("eq_enabled")
         val EQ_PRESET = stringPreferencesKey("eq_preset")
@@ -65,6 +86,11 @@ class UserPreferencesRepository @Inject constructor(
     }
 
     val audioSettings: Flow<AudioSettings> = context.lowKeyDataStore.data.map { prefs ->
+        val rawDark = prefs[Keys.IS_DARK_MODE_ENABLED] ?: (prefs[Keys.PURE_AMOLED] ?: false)
+        val rawGlass = if (rawDark) false else (prefs[Keys.IS_LIQUID_GLASS_ENABLED] ?: true)
+        val resolvedTheme = prefs[Keys.ACTIVE_THEME]?.let { runCatching { AppTheme.valueOf(it) }.getOrNull() }
+            ?: if (rawDark) AppTheme.DEFAULT else AppTheme.LIQUID_GLASS
+
         AudioSettings(
             wifiQuality = prefs[Keys.WIFI_QUALITY]?.let { runCatching { AudioQualityTier.valueOf(it) }.getOrNull() }
                 ?: AudioQualityTier.MAXIMUM,
@@ -75,8 +101,30 @@ class UserPreferencesRepository @Inject constructor(
             audioEnhancement = prefs[Keys.AUDIO_ENHANCEMENT] ?: true,
             infiniteRadioEnabled = prefs[Keys.INFINITE_RADIO] ?: true,
             glassBlurIntensity = prefs[Keys.GLASS_BLUR] ?: 1.0f,
-            pureAmoledMode = prefs[Keys.PURE_AMOLED] ?: false
+            pureAmoledMode = rawDark,
+            isDarkModeEnabled = rawDark,
+            isLiquidGlassEnabled = rawGlass,
+            activeTheme = resolvedTheme
         )
+    }
+
+    val localProfilePhoto: Flow<LocalProfilePhoto> = context.lowKeyDataStore.data.map { prefs ->
+        LocalProfilePhoto(
+            path = prefs[Keys.LOCAL_AVATAR_PATH]?.takeIf { it.isNotBlank() },
+            updatedAtMs = prefs[Keys.LOCAL_AVATAR_UPDATED_AT] ?: 0L
+        )
+    }
+
+    val dismissedUpdateVersion: Flow<String?> = context.lowKeyDataStore.data.map { prefs ->
+        prefs[Keys.DISMISSED_UPDATE_VERSION]?.takeIf { it.isNotBlank() }
+    }
+
+    val notifiedUpdateTag: Flow<String?> = context.lowKeyDataStore.data.map { prefs ->
+        prefs[Keys.NOTIFIED_UPDATE_TAG]?.takeIf { it.isNotBlank() }
+    }
+
+    val lastSeenVersionCode: Flow<Int> = context.lowKeyDataStore.data.map { prefs ->
+        prefs[Keys.LAST_SEEN_VERSION_CODE] ?: 0
     }
 
     val eqState: Flow<EqState> = context.lowKeyDataStore.data.map { prefs ->
@@ -147,7 +195,93 @@ class UserPreferencesRepository @Inject constructor(
     }
 
     suspend fun setPureAmoledMode(enabled: Boolean) {
-        context.lowKeyDataStore.edit { it[Keys.PURE_AMOLED] = enabled }
+        setDarkModeEnabled(enabled)
+    }
+
+    suspend fun setDarkModeEnabled(enabled: Boolean) {
+        context.lowKeyDataStore.edit { prefs ->
+            prefs[Keys.IS_DARK_MODE_ENABLED] = enabled
+            prefs[Keys.IS_LIQUID_GLASS_ENABLED] = !enabled
+            prefs[Keys.PURE_AMOLED] = enabled
+            val currentTheme = prefs[Keys.ACTIVE_THEME]?.let { runCatching { AppTheme.valueOf(it) }.getOrNull() }
+            if (enabled && (currentTheme == null || currentTheme == AppTheme.LIQUID_GLASS)) {
+                prefs[Keys.ACTIVE_THEME] = AppTheme.DEFAULT.name
+            } else if (!enabled && (currentTheme == null || currentTheme == AppTheme.DEFAULT)) {
+                prefs[Keys.ACTIVE_THEME] = AppTheme.LIQUID_GLASS.name
+            }
+        }
+    }
+
+    suspend fun setLiquidGlassEnabled(enabled: Boolean) {
+        context.lowKeyDataStore.edit { prefs ->
+            prefs[Keys.IS_LIQUID_GLASS_ENABLED] = enabled
+            prefs[Keys.IS_DARK_MODE_ENABLED] = !enabled
+            prefs[Keys.PURE_AMOLED] = !enabled
+            val currentTheme = prefs[Keys.ACTIVE_THEME]?.let { runCatching { AppTheme.valueOf(it) }.getOrNull() }
+            if (enabled && (currentTheme == null || currentTheme == AppTheme.DEFAULT)) {
+                prefs[Keys.ACTIVE_THEME] = AppTheme.LIQUID_GLASS.name
+            } else if (!enabled && (currentTheme == null || currentTheme == AppTheme.LIQUID_GLASS)) {
+                prefs[Keys.ACTIVE_THEME] = AppTheme.DEFAULT.name
+            }
+        }
+    }
+
+    suspend fun setActiveTheme(theme: AppTheme) {
+        context.lowKeyDataStore.edit { prefs ->
+            prefs[Keys.ACTIVE_THEME] = theme.name
+            when (theme) {
+                AppTheme.DEFAULT -> {
+                    prefs[Keys.IS_DARK_MODE_ENABLED] = true
+                    prefs[Keys.IS_LIQUID_GLASS_ENABLED] = false
+                    prefs[Keys.PURE_AMOLED] = true
+                }
+                AppTheme.LIQUID_GLASS -> {
+                    prefs[Keys.IS_LIQUID_GLASS_ENABLED] = true
+                    prefs[Keys.IS_DARK_MODE_ENABLED] = false
+                    prefs[Keys.PURE_AMOLED] = false
+                }
+                AppTheme.GTA_VI -> {
+                    val dark = prefs[Keys.IS_DARK_MODE_ENABLED] ?: false
+                    prefs[Keys.IS_DARK_MODE_ENABLED] = dark
+                    prefs[Keys.IS_LIQUID_GLASS_ENABLED] = !dark
+                    prefs[Keys.PURE_AMOLED] = false
+                }
+            }
+        }
+    }
+
+    suspend fun setLocalProfilePhoto(path: String, updatedAtMs: Long) {
+        context.lowKeyDataStore.edit { prefs ->
+            prefs[Keys.LOCAL_AVATAR_PATH] = path
+            prefs[Keys.LOCAL_AVATAR_UPDATED_AT] = updatedAtMs
+        }
+    }
+
+    suspend fun clearLocalProfilePhoto() {
+        context.lowKeyDataStore.edit { prefs ->
+            prefs.remove(Keys.LOCAL_AVATAR_PATH)
+            prefs.remove(Keys.LOCAL_AVATAR_UPDATED_AT)
+        }
+    }
+
+    suspend fun setDismissedUpdateVersion(version: String?) {
+        context.lowKeyDataStore.edit { prefs ->
+            if (version.isNullOrBlank()) prefs.remove(Keys.DISMISSED_UPDATE_VERSION)
+            else prefs[Keys.DISMISSED_UPDATE_VERSION] = version
+        }
+    }
+
+    suspend fun setNotifiedUpdateTag(tag: String?) {
+        context.lowKeyDataStore.edit { prefs ->
+            if (tag.isNullOrBlank()) prefs.remove(Keys.NOTIFIED_UPDATE_TAG)
+            else prefs[Keys.NOTIFIED_UPDATE_TAG] = tag
+        }
+    }
+
+    suspend fun setLastSeenVersionCode(versionCode: Int) {
+        context.lowKeyDataStore.edit { prefs ->
+            prefs[Keys.LAST_SEEN_VERSION_CODE] = versionCode
+        }
     }
 
     suspend fun saveEqState(state: EqState) {

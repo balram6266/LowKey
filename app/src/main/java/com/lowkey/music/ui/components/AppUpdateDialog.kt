@@ -13,12 +13,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.NewReleases
@@ -27,21 +27,27 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.ViewModel
+import coil3.compose.AsyncImage
 import com.lowkey.music.BuildConfig
 import com.lowkey.music.data.remote.update.AppUpdateInfo
 import com.lowkey.music.data.remote.update.AppUpdateManager
 import com.lowkey.music.data.remote.update.AppUpdateState
+import com.lowkey.music.data.remote.update.ChangelogBlock
+import com.lowkey.music.data.remote.update.ReleaseNotesSanitizer
 import com.lowkey.music.ui.theme.LocalDynamicPalette
 import com.lowkey.music.ui.theme.LowKeyColors
 import com.lowkey.music.ui.theme.LowKeyTextStyles
@@ -60,21 +66,27 @@ class AppUpdateViewModel @Inject constructor(
 ) : ViewModel() {
 
     val updateState: StateFlow<AppUpdateState> = appUpdateManager.state
+    val whatsNewNotes: StateFlow<String?> = appUpdateManager.whatsNewNotes
 
     init {
+        appUpdateManager.checkWhatsNewOnLaunch()
         appUpdateManager.checkForUpdate(manual = false)
     }
 
     fun checkManually() = appUpdateManager.checkForUpdate(manual = true)
+    fun openFromNotification() = appUpdateManager.checkForUpdate(manual = false, ignoreDismissed = true)
+    fun dismissForLater(info: AppUpdateInfo) = appUpdateManager.dismissForLater(info)
     fun startDownload(info: AppUpdateInfo) = appUpdateManager.startUpdateDownload(info)
     fun installApk(file: File) = appUpdateManager.installApk(file)
     fun dismiss() = appUpdateManager.cancelDownloadOrDismiss()
+    fun acknowledgeWhatsNew() = appUpdateManager.acknowledgeWhatsNew()
 }
 
 @Composable
 fun AppUpdateDialog(
     state: AppUpdateState,
     onCancel: () -> Unit,
+    onLater: (AppUpdateInfo) -> Unit,
     onUpdate: (AppUpdateInfo) -> Unit,
     onInstallApk: (File) -> Unit
 ) {
@@ -83,7 +95,9 @@ fun AppUpdateDialog(
     val context = LocalContext.current
 
     Dialog(
-        onDismissRequest = onCancel,
+        onDismissRequest = {
+            if (state is AppUpdateState.Available) onLater(state.info) else onCancel()
+        },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Column(
@@ -93,7 +107,7 @@ fun AppUpdateDialog(
                 .liquidGlass(
                     shape = RoundedCornerShape(28.dp),
                     tintColor = Color(0xFF0E1320),
-                    tintAlpha = 0.92f,
+                    tintAlpha = 0.94f,
                     shadowElevation = 24.dp
                 )
                 .padding(22.dp),
@@ -167,11 +181,37 @@ fun AppUpdateDialog(
                     val info = state.info
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .liquidGlassPill(isSelected = true, accentColor = palette.tertiaryAccent)
+                                .padding(horizontal = 12.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = "Update available",
+                                style = LowKeyTextStyles.TabularBadge,
+                                color = LowKeyColors.InkPrimary
+                            )
+                        }
+                        val sizeLabel = formatApkSize(info.apkSizeBytes)
+                        if (sizeLabel.isNotBlank()) {
+                            Text(
+                                text = sizeLabel,
+                                style = LowKeyTextStyles.TabularBadge,
+                                color = palette.tertiaryAccent
+                            )
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(44.dp)
+                                .size(42.dp)
                                 .clip(CircleShape)
                                 .background(palette.tertiaryAccent.copy(alpha = 0.20f)),
                             contentAlignment = Alignment.Center
@@ -180,73 +220,63 @@ fun AppUpdateDialog(
                                 imageVector = Icons.Rounded.NewReleases,
                                 contentDescription = null,
                                 tint = palette.tertiaryAccent,
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier.size(22.dp)
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Update Available",
+                                text = "Version ${info.tagName} is available",
                                 style = MaterialTheme.typography.headlineMedium,
                                 color = LowKeyColors.InkPrimary
                             )
-                            val sizeLabel = formatApkSize(info.apkSizeBytes)
                             Text(
-                                text = "v${BuildConfig.VERSION_NAME} → v${info.versionName}" +
-                                    if (sizeLabel.isNotBlank()) " • $sizeLabel" else "",
-                                style = LowKeyTextStyles.TabularBadge,
-                                color = palette.tertiaryAccent
+                                text = "Installed: v${BuildConfig.VERSION_NAME}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = LowKeyColors.InkSecondary
                             )
                         }
                     }
 
                     Text(
-                        text = "WHAT'S NEW",
+                        text = "CHANGELOG",
                         style = MaterialTheme.typography.labelSmall,
                         color = LowKeyColors.InkTertiary
                     )
 
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 72.dp, max = 250.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color.White.copy(alpha = 0.05f))
-                            .verticalScroll(rememberScrollState())
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    SanitizedChangelogCard(rawNotes = info.releaseNotes)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val cleanedLines = formatReleaseNotes(info.releaseNotes)
-                        if (cleanedLines.isEmpty()) {
+                        TextButton(
+                            onClick = { onLater(info) },
+                            modifier = Modifier.weight(1f)
+                        ) {
                             Text(
-                                text = "New features, audio & playback improvements, and bug fixes.",
-                                style = MaterialTheme.typography.bodyMedium,
+                                text = "Later",
+                                style = MaterialTheme.typography.labelLarge,
                                 color = LowKeyColors.InkSecondary
                             )
-                        } else {
-                            cleanedLines.forEach { line ->
-                                Text(
-                                    text = line,
-                                    style = if (line.startsWith("•")) {
-                                        MaterialTheme.typography.bodyMedium
-                                    } else {
-                                        MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-                                    },
-                                    color = if (line.startsWith("•")) {
-                                        LowKeyColors.InkSecondary
-                                    } else {
-                                        LowKeyColors.InkPrimary
-                                    }
-                                )
-                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1.4f)
+                                .clip(RoundedCornerShape(50))
+                                .background(palette.tertiaryAccent)
+                                .tactileClickable { onUpdate(info) }
+                                .padding(vertical = 13.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (info.hasApkAsset) "Update" else "Open Release",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = Color.Black
+                            )
                         }
                     }
-
-                    DialogActionButtons(
-                        cancelLabel = "Cancel",
-                        confirmLabel = "Update",
-                        onCancel = onCancel,
-                        onConfirm = { onUpdate(info) }
-                    )
                 }
 
                 is AppUpdateState.Downloading -> {
@@ -347,6 +377,143 @@ fun AppUpdateDialog(
 }
 
 @Composable
+fun WhatsNewDialog(
+    versionName: String,
+    releaseNotes: String,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalDynamicPalette.current
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 22.dp)
+                .liquidGlass(
+                    shape = RoundedCornerShape(28.dp),
+                    tintColor = Color(0xFF0E1320),
+                    tintAlpha = 0.94f,
+                    shadowElevation = 24.dp
+                )
+                .padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(palette.tertiaryAccent.copy(alpha = 0.22f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = palette.tertiaryAccent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                Column {
+                    Text(
+                        text = "What's New in v$versionName",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = LowKeyColors.InkPrimary
+                    )
+                    Text(
+                        text = "Installed update highlights",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = LowKeyColors.InkSecondary
+                    )
+                }
+            }
+
+            SanitizedChangelogCard(rawNotes = releaseNotes)
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(50))
+                    .background(palette.tertiaryAccent)
+                    .tactileClickable(onClick = onDismiss)
+                    .padding(vertical = 13.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Got It",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = Color.Black
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SanitizedChangelogCard(rawNotes: String) {
+    val blocks = remember(rawNotes) { ReleaseNotesSanitizer.parse(rawNotes) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 72.dp, max = 270.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color.White.copy(alpha = 0.05f))
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (blocks.isEmpty()) {
+            Text(
+                text = "New features, audio & playback improvements, and bug fixes.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = LowKeyColors.InkSecondary
+            )
+        } else {
+            blocks.forEach { block ->
+                when (block) {
+                    is ChangelogBlock.Heading -> {
+                        Text(
+                            text = block.text,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = LowKeyColors.InkPrimary
+                        )
+                    }
+                    is ChangelogBlock.Bullet -> {
+                        Text(
+                            text = "• ${block.text}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = LowKeyColors.InkSecondary
+                        )
+                    }
+                    is ChangelogBlock.Paragraph -> {
+                        Text(
+                            text = block.text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = LowKeyColors.InkSecondary
+                        )
+                    }
+                    is ChangelogBlock.Image -> {
+                        AsyncImage(
+                            model = block.url,
+                            contentDescription = block.alt ?: "Release preview",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 80.dp, max = 160.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DialogActionButtons(
     cancelLabel: String,
     confirmLabel: String?,
@@ -397,26 +564,4 @@ private fun formatApkSize(bytes: Long): String {
     if (bytes <= 0L) return ""
     val mb = bytes / (1024.0 * 1024.0)
     return String.format(Locale.US, "%.1f MB", mb)
-}
-
-private fun formatReleaseNotes(raw: String): List<String> {
-    if (raw.isBlank()) return emptyList()
-    return raw.lines()
-        .map { it.trim() }
-        .filter { it.isNotBlank() }
-        .mapNotNull { line ->
-            val stripped = line
-                .removePrefix("### ")
-                .removePrefix("## ")
-                .removePrefix("# ")
-                .replace("**", "")
-                .trim()
-            when {
-                stripped.startsWith("- ") -> "• ${stripped.removePrefix("- ").trim()}"
-                stripped.startsWith("* ") -> "• ${stripped.removePrefix("* ").trim()}"
-                stripped.equals("Installation", ignoreCase = true) -> null
-                else -> stripped
-            }
-        }
-        .take(18)
 }

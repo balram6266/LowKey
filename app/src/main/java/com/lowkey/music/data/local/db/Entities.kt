@@ -22,6 +22,8 @@ data class TrackEntity(
     val isLiked: Boolean = false,
     val isDownloaded: Boolean = false,
     val localFilePath: String? = null,
+    val contentUri: String? = null,
+    val genre: String? = null,
     val audioQualityBadge: String = "OPUS 251",
     val playCount: Int = 0,
     val lastPlayedAt: Long = 0L,
@@ -41,6 +43,8 @@ data class TrackEntity(
         isLiked = isLiked,
         isDownloaded = isDownloaded,
         localFilePath = localFilePath,
+        contentUri = contentUri,
+        genre = genre,
         audioQualityBadge = audioQualityBadge
     )
 
@@ -63,6 +67,8 @@ data class TrackEntity(
             isLiked = track.isLiked,
             isDownloaded = track.isDownloaded,
             localFilePath = track.localFilePath,
+            contentUri = track.contentUri,
+            genre = track.genre,
             audioQualityBadge = track.audioQualityBadge,
             playCount = playCount,
             lastPlayedAt = lastPlayedAt

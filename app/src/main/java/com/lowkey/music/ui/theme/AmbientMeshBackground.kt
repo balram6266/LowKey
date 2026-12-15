@@ -20,6 +20,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -27,12 +29,58 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import com.lowkey.music.domain.model.AppTheme
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Full-screen iOS 26 Apple Music ambient blurred color canvas extracted from active album art.
+ * Lightweight 60fps Vice Neon horizon gradient wash used on Home header, Artist hero backdrop,
+ * active bottom-bar indicator, and Now Playing glow when AppTheme.GTA_VI is active.
+ * Automatically pauses drift when reduced-motion is active.
+ */
+fun Modifier.viceHorizonWash(
+    alpha: Float = 0.34f,
+    animate: Boolean = true
+): Modifier = composed {
+    val activeTheme = LocalActiveTheme.current
+    if (activeTheme != AppTheme.GTA_VI) return@composed this
+
+    val reducedMotion = LocalReducedMotion.current
+    val phase = if (animate && !reducedMotion) {
+        val transition = rememberInfiniteTransition(label = "viceHorizon")
+        val p by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 12_000, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "vicePhase"
+        )
+        p
+    } else 0.35f
+
+    this.drawBehind {
+        val shiftX = size.width * (0.15f + 0.25f * phase)
+        drawRect(
+            brush = Brush.linearGradient(
+                colors = listOf(
+                    ViceNeonColors.SunsetMagenta.copy(alpha = alpha),
+                    ViceNeonColors.MiamiCoral.copy(alpha = alpha * 0.72f),
+                    ViceNeonColors.PalmCyan.copy(alpha = alpha * 0.60f),
+                    Color.Transparent
+                ),
+                start = Offset(shiftX - size.width * 0.3f, 0f),
+                end = Offset(size.width, size.height)
+            )
+        )
+    }
+}
+
+/**
+ * Full-screen ambient canvas extracted from active album art, or Vice Neon horizon glow in GTA VI,
+ * or crisp zero-shader opaque dark canvas in Dark Mode.
  */
 @Composable
 fun AmbientMeshBackground(
@@ -43,23 +91,62 @@ fun AmbientMeshBackground(
     allowPureAmoledBlack: Boolean = true,
     content: @Composable BoxScope.() -> Unit = {}
 ) {
-    val isPureAmoled = LocalPureAmoledMode.current && allowPureAmoledBlack
-    val effectiveIntensity = if (isPureAmoled) {
-        (intensity * 0.24f).coerceIn(0.08f, 0.35f)
+    val activeTheme = LocalActiveTheme.current
+    val isDarkMode = LocalIsDarkModeEnabled.current
+    val isLiquidGlass = LocalIsLiquidGlassEnabled.current
+    val reducedMotion = LocalReducedMotion.current
+
+    val isGtaTheme = activeTheme == AppTheme.GTA_VI
+    val shouldAnimate = animateMotion && !reducedMotion
+
+    // Crisp opaque Dark Mode (no blur shaders, pure OLED / dark canvas)
+    if (isDarkMode && !isGtaTheme) {
+        val base = if (allowPureAmoledBlack) LowKeyColors.PureAmoledBlack else LowKeyColors.VoidBlack
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(base)
+        ) {
+            if (!allowPureAmoledBlack) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0.0f to palette.primaryGlow.copy(alpha = 0.22f),
+                                0.55f to LowKeyColors.Obsidian,
+                                1.0f to LowKeyColors.PureAmoledBlack
+                            )
+                        )
+                )
+            }
+            content()
+        }
+        return
+    }
+
+    val effectivePalette = if (isGtaTheme) DynamicTrackPalette.ViceNeon else palette
+    val baseCanvasColor = when {
+        isGtaTheme -> ViceNeonColors.TwilightBase
+        !isLiquidGlass -> LowKeyColors.PureAmoledBlack
+        else -> LowKeyColors.VoidBlack
+    }
+
+    val effectiveIntensity = if (isGtaTheme) {
+        intensity.coerceIn(0.35f, 1.25f)
     } else {
         intensity.coerceIn(0.2f, 1.35f)
     }
-    val baseCanvasColor = if (isPureAmoled) LowKeyColors.PureAmoledBlack else LowKeyColors.VoidBlack
 
     val animSpec = tween<Color>(durationMillis = 1200, easing = FastOutSlowInEasing)
-    val primary by animateColorAsState(palette.primaryGlow, animSpec, label = "meshPrimary")
-    val secondary by animateColorAsState(palette.secondaryGlow, animSpec, label = "meshSecondary")
-    val tertiary by animateColorAsState(palette.tertiaryAccent, animSpec, label = "meshTertiary")
-    val deepShadow by animateColorAsState(palette.deepShadow, animSpec, label = "meshShadow")
+    val primary by animateColorAsState(effectivePalette.primaryGlow, animSpec, label = "meshPrimary")
+    val secondary by animateColorAsState(effectivePalette.secondaryGlow, animSpec, label = "meshSecondary")
+    val tertiary by animateColorAsState(effectivePalette.tertiaryAccent, animSpec, label = "meshTertiary")
+    val deepShadow by animateColorAsState(effectivePalette.deepShadow, animSpec, label = "meshShadow")
 
     val densityPx = LocalDensity.current.density
-    val cachedBlurEffect = remember(densityPx) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    val cachedBlurEffect = remember(densityPx, isLiquidGlass) {
+        if (isLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val blurPx = 58f * densityPx
             RenderEffect
                 .createBlurEffect(blurPx, blurPx, Shader.TileMode.MIRROR)
@@ -67,7 +154,7 @@ fun AmbientMeshBackground(
         } else null
     }
 
-    val (a, b, c) = if (animateMotion) {
+    val (a, b, c) = if (shouldAnimate) {
         val infiniteTransition = rememberInfiniteTransition(label = "meshDrift")
         val phaseA by infiniteTransition.animateFloat(
             initialValue = 0f,
@@ -122,7 +209,7 @@ fun AmbientMeshBackground(
             drawRect(
                 brush = Brush.verticalGradient(
                     colors = listOf(
-                        deepShadow.copy(alpha = if (isPureAmoled) 0.28f else 0.88f),
+                        deepShadow.copy(alpha = 0.88f),
                         baseCanvasColor
                     )
                 )

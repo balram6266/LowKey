@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.MoreVert
@@ -558,6 +559,14 @@ fun TrackRowItem(
                                 imageVector = Icons.Rounded.CheckCircle,
                                 contentDescription = "Downloaded",
                                 tint = LowKeyColors.OpusTeal,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        downloadProgress?.status == DownloadStatus.FAILED -> {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = "Download failed — tap to retry",
+                                tint = LowKeyColors.CrimsonGlow,
                                 modifier = Modifier.size(18.dp)
                             )
                         }

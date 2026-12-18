@@ -162,7 +162,7 @@ class LowKeyPlaybackService : MediaSessionService() {
                         audioFormatMonitor.recordResolvedStream(trackId, localSource)
                         ResolvedDataTarget(localUri, isLocal = true, cacheTierKey = "OFFLINE", userAgent = null)
                     } else {
-                        val stream = withTimeoutOrNull(12_000L) {
+                        val stream = withTimeoutOrNull(20_000L) {
                             streamResolver.resolveStream(trackId)
                         } ?: throw IOException("Unable to resolve playable audio stream for $trackId")
                         audioFormatMonitor.recordResolvedStream(trackId, stream)

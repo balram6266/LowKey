@@ -18,8 +18,8 @@ android {
         applicationId = "com.lowkey.music"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.0.7"
+        versionCode = 9
+        versionName = "1.0.8"
 
         buildConfigField("String", "GITHUB_REPO", "\"balram6266/LowKey\"")
 
@@ -158,4 +158,6 @@ dependencies {
 
     // NewPipeExtractor (YouTube & YouTube Music stream extraction)
     implementation(libs.newpipe.extractor)
+
+    testImplementation("junit:junit:4.13.2")
 }

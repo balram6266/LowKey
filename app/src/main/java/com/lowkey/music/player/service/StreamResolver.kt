@@ -12,7 +12,10 @@ import javax.inject.Singleton
 
 interface StreamResolver {
     suspend fun resolveStream(trackId: String): StreamSource?
-    suspend fun resolveDownloadStream(trackId: String): StreamSource? = resolveStream(trackId)
+    suspend fun resolveDownloadStream(
+        trackId: String,
+        excludedClients: Set<String> = emptySet()
+    ): StreamSource? = resolveStream(trackId)
     suspend fun prewarmStream(trackId: String) {}
     fun invalidateStream(trackId: String, failedClient: String? = null) {}
 }

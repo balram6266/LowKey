@@ -1128,11 +1128,10 @@ private fun AboutSubpage(
                     color = LowKeyColors.InkPrimary
                 )
                 Text(
-                    text = "• Equalizer now starts OFF by default until you manually enable it.\n" +
-                        "• Search & Quick Picks Radio Queue: tapping any song immediately starts playback and builds a YouTube Music Up Next radio queue.\n" +
-                        "• Browse Genres & Moods: 23 visual mood & genre cards with dedicated genre song & playlist feeds.\n" +
-                        "• Song Recognition & Voice Search: identify playing music via microphone or speak a song name to search YouTube Music.\n" +
-                        "• In-App GitHub Updater: automatic update checks with release notes and one-tap APK install.",
+                    text = "• Multi-Client Download Engine: resilient 4x parallel 5G/Wi-Fi downloads with matched stream headers, automatic client fallback, MediaStore M4A/Opus indexing, and embedded artwork & metadata.\n" +
+                        "• 6x Parallel APK Auto-Updater: resumable Range update downloads with live MB/s progress, integrity checks, and one-tap install.\n" +
+                        "• Instant Playback & Auto-Recovery: fast direct stream engine with automatic client fallback and pre-resolved Up Next queue.\n" +
+                        "• Live Audio Engine & Visuals: 10-band EQ, Dolby Atmos spatializer, Liquid Glass, Dark Mode, GTA VI Vice Neon, Wi-Fi Jam, AI Playlist Studio, and Song Recognition.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = LowKeyColors.InkSecondary
                 )

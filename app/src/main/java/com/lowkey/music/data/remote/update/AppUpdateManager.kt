@@ -243,7 +243,8 @@ class AppUpdateManager @Inject constructor(
                 if (!downloadedOk) {
                     downloadResumableSingleStream(
                         info = info,
-                        url = effectiveUrl,
+                        primaryUrl = effectiveUrl,
+                        canonicalUrl = apkUrl,
                         knownTotalBytes = totalBytes,
                         tempFile = tempFile,
                         supportsRanges = probe.supportsRanges
@@ -400,7 +401,8 @@ class AppUpdateManager @Inject constructor(
                     .build()
 
                 downloadClient.newCall(req).execute().use { resp ->
-                    if (resp.code != 206 && resp.code != 200) return@use false
+                    // Strictly require 206 Partial Content; accepting 200 here would write byte 0 at currentStart!
+                    if (resp.code != 206) return@use false
                     val body = resp.body ?: return@use false
                     val buffer = ByteArray(64 * 1024)
                     RandomAccessFile(tempFile, "rw").use { raf ->
@@ -437,12 +439,15 @@ class AppUpdateManager @Inject constructor(
 
     private suspend fun downloadResumableSingleStream(
         info: AppUpdateInfo,
-        url: String,
+        primaryUrl: String,
+        canonicalUrl: String,
         knownTotalBytes: Long,
         tempFile: File,
         supportsRanges: Boolean
     ) {
         if (tempFile.exists()) tempFile.delete()
+        var currentUrl = primaryUrl
+        var currentSupportsRanges = supportsRanges
         var downloaded = 0L
         var totalBytes = knownTotalBytes
         val startTimeMs = System.currentTimeMillis()
@@ -453,9 +458,9 @@ class AppUpdateManager @Inject constructor(
         for (attempt in 0..3) {
             if (attempt > 0) delay(600L * attempt)
             try {
-                val canResume = supportsRanges && downloaded > 0L
+                val canResume = currentSupportsRanges && downloaded > 0L
                 val reqBuilder = Request.Builder()
-                    .url(url)
+                    .url(currentUrl)
                     .header("User-Agent", "LowKey-Music-Android/${BuildConfig.VERSION_NAME}")
                 if (canResume) {
                     reqBuilder.header("Range", "bytes=$downloaded-")
@@ -465,7 +470,19 @@ class AppUpdateManager @Inject constructor(
                 }
 
                 downloadClient.newCall(reqBuilder.build()).execute().use { response ->
+                    if (response.code == 416) {
+                        downloaded = 0L
+                        if (tempFile.exists()) tempFile.delete()
+                        throw IllegalStateException("Range offset reset required (HTTP 416).")
+                    }
                     if (!response.isSuccessful) {
+                        // Signed GitHub CDN redirect URLs can expire or reject direct reuse; fall back to canonical release URL
+                        if (currentUrl != canonicalUrl && response.code in listOf(400, 403, 404, 410)) {
+                            currentUrl = canonicalUrl
+                            currentSupportsRanges = false
+                            downloaded = 0L
+                            if (tempFile.exists()) tempFile.delete()
+                        }
                         throw IllegalStateException("Download failed (HTTP ${response.code}).")
                     }
                     val body = response.body ?: throw IllegalStateException("Empty APK response.")
@@ -660,6 +677,7 @@ class AppUpdateManager @Inject constructor(
         val request = Request.Builder()
             .url(LATEST_RELEASE_API_URL)
             .header("Accept", "application/vnd.github+json")
+            .header("Cache-Control", "no-cache")
             .header("User-Agent", "LowKey-Music-Android/${BuildConfig.VERSION_NAME}")
             .build()
 
@@ -713,6 +731,7 @@ class AppUpdateManager @Inject constructor(
     private fun fetchLatestReleaseViaWebFallback(): AppUpdateInfo? {
         val latestReq = Request.Builder()
             .url("https://github.com/${BuildConfig.GITHUB_REPO}/releases/latest")
+            .header("Cache-Control", "no-cache")
             .header("User-Agent", "LowKey-Music-Android/${BuildConfig.VERSION_NAME}")
             .build()
         val tagName = okHttpClient.newCall(latestReq).execute().use { resp ->
@@ -732,7 +751,7 @@ class AppUpdateManager @Inject constructor(
             okHttpClient.newCall(assetsReq).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val html = resp.body?.string().orEmpty()
-                Regex("""href="([^"]+\.apk)"""").find(html)?.groupValues?.getOrNull(1)
+                Regex("""href="([^"]+\.apk(?:\?[^"]*)?)"""").find(html)?.groupValues?.getOrNull(1)
             }
         }.getOrNull()
 
@@ -786,10 +805,10 @@ class AppUpdateManager @Inject constructor(
 
         private val DEFAULT_WHATS_NEW_NOTES = """
             ### Highlights in v${BuildConfig.VERSION_NAME}
-            - 6x Faster Multi-Segment App Updater: parallel HTTP Range downloads with automatic per-segment resume, 60s socket resilience, live MB/s progress, and accidental-tap cancellation protection.
-            - Instant Song Playback & Auto-Recovery: fast direct stream engine with multi-client fallback, automatic 403/timeout recovery, and 350ms fast-start buffering.
-            - Pre-Resolved Queue & Smarter Radio: upcoming tracks pre-resolve in the background for seamless Up Next transitions.
-            - Supersmooth 120Hz UI: zero-allocation ambient mesh shaders, isolated scrubber updates, and instant local-first Home feed loading.
+            - Fixed Music Downloads: matched stream client headers on CDN downloads, multi-client fallback (InnerTube + NewPipe + Rescue Search), strict 206 Range safety, and MediaStore + app-private storage fallback.
+            - Download Controls & Error Recovery: cancel active downloads, see exact failure reasons, and retry failed tracks in one tap from Library → Downloads.
+            - Hardened 6x Parallel APK Updater: strict 206 Range validation, 416 offset reset, and canonical GitHub URL fallback when CDN redirect tokens expire.
+            - Playback & UI Polish: extended stream fallback timeout, offline delete confirmation dialog, and up-to-date release notes.
         """.trimIndent()
 
         fun isNewerVersion(remote: String, current: String): Boolean {

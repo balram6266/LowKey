@@ -109,6 +109,7 @@ fun LibraryScreen(
     val downloadedTracks by viewModel.downloadedTracks.collectAsStateWithLifecycle()
     val offlineTracks by viewModel.offlineTracks.collectAsStateWithLifecycle()
     val activeDownloadItems by viewModel.activeDownloadItems.collectAsStateWithLifecycle()
+    val failedDownloadItems by viewModel.failedDownloadItems.collectAsStateWithLifecycle()
     val hasLocalAudioPermission by viewModel.hasLocalAudioPermission.collectAsStateWithLifecycle()
     val historyTracks by viewModel.historyTracks.collectAsStateWithLifecycle()
     val favoriteArtists by viewModel.favoriteArtists.collectAsStateWithLifecycle()
@@ -693,6 +694,17 @@ fun LibraryScreen(
                                         style = LowKeyTextStyles.TabularBadge,
                                         color = LowKeyColors.OpusTeal
                                     )
+                                    IconButton(
+                                        onClick = { viewModel.cancelDownload(item.track.id) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Cancel download",
+                                            tint = LowKeyColors.InkSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
                                 }
                                 LinearProgressIndicator(
                                     progress = { prog.progress.coerceIn(0f, 1f) },
@@ -703,6 +715,79 @@ fun LibraryScreen(
                                         .height(5.dp)
                                         .clip(RoundedCornerShape(50))
                                 )
+                            }
+                        }
+                    }
+
+                    if (failedDownloadItems.isNotEmpty()) {
+                        item(key = "failed_downloads_hdr") {
+                            Text(
+                                text = "Needs Attention (${failedDownloadItems.size})",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = LowKeyColors.CrimsonGlow,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+                            )
+                        }
+                        items(failedDownloadItems, key = { "failed_${it.track.id}" }) { item ->
+                            val reason = item.progress.errorMessage ?: "Download failed. Tap Retry."
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                                    .liquidGlass(
+                                        shape = RoundedCornerShape(18.dp),
+                                        tintColor = LowKeyColors.CrimsonGlow,
+                                        tintAlpha = 0.14f
+                                    )
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                BespokeArtwork(
+                                    artworkUrl = item.track.artworkUrl,
+                                    contentDescription = item.track.title,
+                                    cornerRadius = 10.dp,
+                                    modifier = Modifier.size(44.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.track.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = LowKeyColors.InkPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = reason,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = LowKeyColors.CrimsonGlow,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .liquidGlassPill(isSelected = true, accentColor = LowKeyColors.OpusTeal)
+                                        .tactileClickable { viewModel.downloadTrack(item.track) }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "Retry",
+                                        style = LowKeyTextStyles.TabularBadge,
+                                        color = LowKeyColors.InkPrimary
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { viewModel.dismissFailedDownload(item.track.id) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Dismiss failed download",
+                                        tint = LowKeyColors.InkSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -753,7 +838,7 @@ fun LibraryScreen(
                         }
                     }
 
-                    if (offlineTracks.isEmpty() && activeDownloadItems.isEmpty()) {
+                    if (offlineTracks.isEmpty() && activeDownloadItems.isEmpty() && failedDownloadItems.isEmpty()) {
                         item { EmptyLibraryNote("Tap Download on any track or scan device music to listen offline with zero internet.") }
                     } else if (offlineTracks.isNotEmpty()) {
                         item(key = "downloaded_songs_hdr") {

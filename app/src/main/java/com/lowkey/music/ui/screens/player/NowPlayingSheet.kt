@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -952,10 +953,14 @@ private fun ImmersiveArtworkStage(
                     )
                 }
 
+                val isFailed = downloadProgress?.status == DownloadStatus.FAILED
                 Box(
                     modifier = Modifier
                         .size(40.dp)
-                        .frostedCircularButton(isActive = isDownloaded, accentColor = LowKeyColors.OpusTeal)
+                        .frostedCircularButton(
+                            isActive = isDownloaded || isFailed,
+                            accentColor = if (isFailed) LowKeyColors.CrimsonGlow else LowKeyColors.OpusTeal
+                        )
                         .tactileClickable(onClick = onDownload),
                     contentAlignment = Alignment.Center
                 ) {
@@ -968,9 +973,21 @@ private fun ImmersiveArtworkStage(
                         )
                     } else {
                         Icon(
-                            imageVector = if (isDownloaded) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
-                            contentDescription = if (isDownloaded) "Remove offline download" else "Download offline",
-                            tint = if (isDownloaded) LowKeyColors.OpusTeal else LowKeyColors.InkPrimary,
+                            imageVector = when {
+                                isDownloaded -> Icons.Rounded.CheckCircle
+                                isFailed -> Icons.Rounded.ErrorOutline
+                                else -> Icons.Rounded.Download
+                            },
+                            contentDescription = when {
+                                isDownloaded -> "Remove offline download"
+                                isFailed -> "Download failed — tap to retry"
+                                else -> "Download offline"
+                            },
+                            tint = when {
+                                isDownloaded -> LowKeyColors.OpusTeal
+                                isFailed -> LowKeyColors.CrimsonGlow
+                                else -> LowKeyColors.InkPrimary
+                            },
                             modifier = Modifier.size(19.dp)
                         )
                     }

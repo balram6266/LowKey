@@ -338,56 +338,118 @@ class YouTubeMusicRepository @Inject constructor(
         }
     }
 
-    override suspend fun resolveDownloadStream(trackId: String): StreamSource? = withContext(Dispatchers.IO) {
+    override suspend fun resolveDownloadStream(
+        trackId: String,
+        excludedClients: Set<String>
+    ): StreamSource? = withContext(Dispatchers.IO) {
+        if (trackId.isBlank()) return@withContext null
         val downloadTier = currentAudioSettings().downloadQuality
         val cookie = latestCookieHeader ?: preferencesRepository.ytMusicAccount.first().cookieHeader
 
-        // Fast InnerTube M4A stream resolution first
-        val bundle = runCatching {
-            innerTubeClient.fetchDirectAudioFormats(trackId, cookie)
-        }.getOrNull()
-        if (bundle != null && bundle.formats.isNotEmpty()) {
-            val m4aPool = bundle.formats.filter { it.isM4a }.ifEmpty { bundle.formats }
-            val selected = selectInnerTubeFormatForTier(m4aPool, downloadTier)
-                ?: m4aPool.maxByOrNull { it.bitrateKbps }
-            if (selected != null) {
-                val label = if (selected.isOpus) "OPUS ${selected.bitrateKbps}K" else "AAC ${selected.bitrateKbps}K"
-                return@withContext StreamSource(
-                    url = selected.url,
-                    mimeType = selected.mimeType,
-                    bitrateKbps = selected.bitrateKbps,
-                    sampleRateHz = selected.sampleRateHz,
-                    codecLabel = label,
-                    isHiRes = selected.bitrateKbps >= 250 || downloadTier == AudioQualityTier.MAXIMUM,
-                    qualityTier = downloadTier,
-                    userAgent = bundle.userAgent,
-                    sourceClient = bundle.clientName
-                )
+        // 1. Fast InnerTube direct stream resolution (respecting excluded clients)
+        resolveDownloadViaInnerTube(trackId, downloadTier, cookie, excludedClients)?.let {
+            return@withContext it
+        }
+
+        // 2. Fallback: NewPipeExtractor (www.youtube.com then music.youtube.com)
+        if ("NEWPIPE_YT" !in excludedClients) {
+            resolveDownloadViaNewPipe("https://www.youtube.com/watch?v=$trackId", downloadTier, "NEWPIPE_YT")?.let {
+                return@withContext it
+            }
+        }
+        if ("NEWPIPE_YTM" !in excludedClients) {
+            resolveDownloadViaNewPipe("https://music.youtube.com/watch?v=$trackId", downloadTier, "NEWPIPE_YTM")?.let {
+                return@withContext it
             }
         }
 
-        val watchUrl = "https://www.youtube.com/watch?v=$trackId"
+        // 3. Rescue fallback: resolve an alternate playable videoId by title + artist
+        if ("RESCUE_SEARCH" !in excludedClients) {
+            val hint = audioFormatMonitor.getTrackHint(trackId)
+                ?: lowKeyDao.getTrackById(trackId)?.let { it.title to it.artist }
+            if (hint != null && hint.first.isNotBlank()) {
+                val query = "${hint.first} ${hint.second}".trim()
+                val candidates = runCatching {
+                    innerTubeClient.search(query, SearchFilter.SONGS, cookie).tracks
+                }.getOrDefault(emptyList())
+                    .filter { it.id.isNotBlank() && it.id != trackId }
+                    .take(3)
+                for (alt in candidates) {
+                    val altStream = resolveDownloadViaInnerTube(alt.id, downloadTier, cookie, emptySet())
+                        ?: resolveDownloadViaNewPipe("https://www.youtube.com/watch?v=${alt.id}", downloadTier, "RESCUE_SEARCH")
+                    if (altStream != null) {
+                        return@withContext altStream.copy(sourceClient = "RESCUE_SEARCH")
+                    }
+                }
+            }
+        }
+
+        null
+    }
+
+    private suspend fun resolveDownloadViaInnerTube(
+        videoId: String,
+        downloadTier: AudioQualityTier,
+        cookie: String?,
+        excludedClients: Set<String>
+    ): StreamSource? {
+        val bundle = runCatching {
+            innerTubeClient.fetchDirectAudioFormats(videoId, cookie, excludedClients)
+        }.getOrNull() ?: return null
+        if (bundle.formats.isEmpty()) return null
+
+        // Prefer M4A / AAC >= 96 kbps for universal MediaStore + iTunes cover art tagging;
+        // fall back to full format pool if only low-bitrate M4A or Opus is available.
+        val goodM4aPool = bundle.formats.filter { it.isM4a && it.bitrateKbps >= 96 }
+        val anyM4aPool = bundle.formats.filter { it.isM4a }
+        val pool = when {
+            goodM4aPool.isNotEmpty() -> goodM4aPool
+            downloadTier == AudioQualityTier.LOW && anyM4aPool.isNotEmpty() -> anyM4aPool
+            else -> anyM4aPool.ifEmpty { bundle.formats }
+        }
+        val selected = selectInnerTubeFormatForTier(pool, downloadTier)
+            ?: pool.maxByOrNull { it.bitrateKbps }
+            ?: return null
+
+        val label = if (selected.isOpus) "OPUS ${selected.bitrateKbps}K" else "AAC ${selected.bitrateKbps}K"
+        return StreamSource(
+            url = selected.url,
+            mimeType = selected.mimeType,
+            bitrateKbps = selected.bitrateKbps,
+            sampleRateHz = selected.sampleRateHz,
+            codecLabel = label,
+            isHiRes = selected.bitrateKbps >= 250 || downloadTier == AudioQualityTier.MAXIMUM,
+            qualityTier = downloadTier,
+            userAgent = bundle.userAgent,
+            sourceClient = bundle.clientName
+        )
+    }
+
+    private fun resolveDownloadViaNewPipe(
+        watchUrl: String,
+        downloadTier: AudioQualityTier,
+        clientTag: String
+    ): StreamSource? {
         val streamInfo = runCatching {
             StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
-        }.getOrNull() ?: return@withContext resolveStream(trackId)
+        }.getOrNull() ?: return null
 
         val audioStreams = streamInfo.audioStreams.filter { !it.content.isNullOrBlank() }
-        if (audioStreams.isEmpty()) return@withContext resolveStream(trackId)
+        if (audioStreams.isEmpty()) return null
 
-        // Prefer M4A / AAC matching the user's Download Quality tier for universal MediaStore + Files visibility
         val m4aStreams = audioStreams.filter {
             it.format == MediaFormat.M4A || it.format?.mimeType?.contains("mp4", true) == true
         }
         val pool = m4aStreams.ifEmpty { audioStreams }
         val selected = selectAudioStreamForTier(pool, downloadTier)
             ?: pool.maxByOrNull { normalizeKbps(it) }
-            ?: return@withContext null
+            ?: return null
 
         val isOpus = selected.format == MediaFormat.WEBMA_OPUS || selected.codec.orEmpty().contains("opus", true)
         val bitrate = normalizeKbps(selected)
         val codecLabel = if (isOpus) "OPUS ${bitrate}K" else "AAC ${bitrate}K"
 
-        StreamSource(
+        return StreamSource(
             url = selected.content,
             mimeType = selected.format?.mimeType ?: if (isOpus) "audio/webm" else "audio/mp4",
             bitrateKbps = bitrate,
@@ -396,7 +458,7 @@ class YouTubeMusicRepository @Inject constructor(
             isHiRes = bitrate >= 250 || downloadTier == AudioQualityTier.MAXIMUM,
             qualityTier = downloadTier,
             userAgent = NewPipeDownloader.USER_AGENT,
-            sourceClient = "NEWPIPE_YT"
+            sourceClient = clientTag
         )
     }
 
@@ -1414,7 +1476,11 @@ class YouTubeMusicRepository @Inject constructor(
 
         val request = Request.Builder()
             .url(stream.url)
-            .addHeader("User-Agent", "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14)")
+            .addHeader(
+                "User-Agent",
+                stream.userAgent?.takeIf { it.isNotBlank() }
+                    ?: "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14)"
+            )
             .build()
 
         val success = runCatching {

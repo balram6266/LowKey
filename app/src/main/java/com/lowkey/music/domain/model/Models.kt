@@ -157,7 +157,8 @@ data class DownloadProgress(
     val status: DownloadStatus = DownloadStatus.IDLE,
     val speedBytesPerSec: Long = 0L,
     val bytesDownloaded: Long = 0L,
-    val totalBytes: Long = 0L
+    val totalBytes: Long = 0L,
+    val errorMessage: String? = null
 )
 
 enum class EqualizerPreset(

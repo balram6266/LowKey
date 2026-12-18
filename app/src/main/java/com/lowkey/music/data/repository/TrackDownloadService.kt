@@ -146,7 +146,7 @@ class TrackDownloadService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_update_notification)
             .setContentTitle(title)
             .setContentText(subText ?: "High-speed background download")
             .setOngoing(true)

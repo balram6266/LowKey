@@ -108,6 +108,7 @@ fun HomeScreen(
     val account by viewModel.accountState.collectAsStateWithLifecycle()
     val localPhoto by viewModel.localProfilePhoto.collectAsStateWithLifecycle()
     val palette = LocalDynamicPalette.current
+    var pendingDeleteOfflineTrack by remember { mutableStateOf<Track?>(null) }
 
     val reelsState = uiState.reelsState
     if (reelsState != null) {
@@ -606,7 +607,7 @@ fun HomeScreen(
                         downloadProgress = downloads[track.id],
                         isDownloaded = true,
                         showDeleteWhenDownloaded = !isLocalScanned,
-                        onDownloadClick = if (isLocalScanned) null else ({ viewModel.deleteDownload(track.id) }),
+                        onDownloadClick = if (isLocalScanned) null else ({ pendingDeleteOfflineTrack = track }),
                         onArtistClick = { t ->
                             onOpenArtist(ArtistTarget(t.artistId, t.artist, t.artworkUrl))
                         },
@@ -701,6 +702,18 @@ fun HomeScreen(
         }
     }
     }
+
+    pendingDeleteOfflineTrack?.let { targetTrack ->
+        DeleteDownloadDialog(
+            title = "Delete Downloaded Song?",
+            message = "Remove '${targetTrack.title}' from offline device storage?",
+            onConfirm = {
+                viewModel.deleteDownload(targetTrack.id)
+                pendingDeleteOfflineTrack = null
+            },
+            onDismiss = { pendingDeleteOfflineTrack = null }
+        )
+    }
 }
 
 @Composable
@@ -721,6 +734,7 @@ private fun TrendingOnReelsView(
     bottomContentPadding: Dp
 ) {
     val palette = LocalDynamicPalette.current
+    var pendingDeleteOfflineTrack by remember { mutableStateOf<Track?>(null) }
     var pendingDeleteTrack by remember { mutableStateOf<Track?>(null) }
 
     LazyColumn(
@@ -896,6 +910,7 @@ private fun MoodGenreExploreView(
     bottomContentPadding: Dp
 ) {
     val palette = LocalDynamicPalette.current
+    var pendingDeleteOfflineTrack by remember { mutableStateOf<Track?>(null) }
     var pendingDeleteTrack by remember { mutableStateOf<Track?>(null) }
     LazyColumn(
         modifier = Modifier
@@ -1003,6 +1018,7 @@ private fun QuickPicksHeroCarousel(
     onArtistClick: (Track) -> Unit
 ) {
     val palette = LocalDynamicPalette.current
+    var pendingDeleteOfflineTrack by remember { mutableStateOf<Track?>(null) }
     val items = section.items.take(8)
     if (items.isEmpty()) return
     val pagerState = rememberPagerState(pageCount = { items.size })
@@ -1152,6 +1168,7 @@ private fun ParallaxGlassTrackShelf(
     onSeeAllClick: (() -> Unit)? = null
 ) {
     val palette = LocalDynamicPalette.current
+    var pendingDeleteOfflineTrack by remember { mutableStateOf<Track?>(null) }
     val listState = rememberLazyListState()
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {

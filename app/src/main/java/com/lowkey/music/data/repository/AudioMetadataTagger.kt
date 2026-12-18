@@ -139,7 +139,7 @@ object AudioMetadataTagger {
             }
 
             if (!tempOut.exists() || tempOut.length() <= 0L) return@runCatching false
-            if (!file.delete() || !tempOut.renameTo(file)) {
+            if (!tempOut.renameTo(file)) {
                 tempOut.copyTo(file, overwrite = true)
                 tempOut.delete()
             }

@@ -46,6 +46,7 @@ class LibraryViewModel @Inject constructor(
     val playbackState: StateFlow<PlaybackState> = playerController.state
     val downloadsState: StateFlow<Map<String, DownloadProgress>> = downloadManager.downloads
     val activeDownloadItems: StateFlow<List<ActiveDownloadItem>> = downloadManager.activeDownloadItems
+    val failedDownloadItems: StateFlow<List<ActiveDownloadItem>> = downloadManager.failedDownloadItems
     val downloadedTrackIds: StateFlow<Set<String>> = downloadManager.downloadedTrackIds
 
     val account: StateFlow<YtMusicAccount> = preferencesRepository.ytMusicAccount
@@ -185,6 +186,14 @@ class LibraryViewModel @Inject constructor(
 
     fun downloadTrack(track: Track) {
         downloadManager.startDownload(track)
+    }
+
+    fun cancelDownload(trackId: String) {
+        downloadManager.cancelDownload(trackId)
+    }
+
+    fun dismissFailedDownload(trackId: String) {
+        downloadManager.dismissFailedDownload(trackId)
     }
 
     fun deleteDownload(trackId: String) {

@@ -39,7 +39,154 @@ class InnerTubeClient @Inject constructor(
     @Volatile
     private var cachedVisitorData: String? = null
 
-    suspend fun fetchHomeFeed(cookie: String?): List<EditorialSection> = withContext(Dispatchers.IO) {
+    data class InnerTubeAudioFormat(
+        val url: String,
+        val mimeType: String,
+        val bitrateKbps: Int,
+        val sampleRateHz: Int,
+        val isOpus: Boolean,
+        val isM4a: Boolean
+    )
+
+    data class InnerTubeStreamBundle(
+        val clientName: String,
+        val userAgent: String,
+        val formats: List<InnerTubeAudioFormat>
+    )
+
+    private data class PlayerClientSpec(
+        val name: String,
+        val version: String,
+        val clientIdHeader: String,
+        val userAgent: String,
+        val deviceMake: String? = null,
+        val deviceModel: String? = null,
+        val osName: String = "Android",
+        val osVersion: String = "14",
+        val androidSdkVersion: Int? = 34,
+        val host: String = "https://music.youtube.com",
+        val sendCookie: Boolean = false
+    )
+
+    /**
+     * Fast direct InnerTube /player audio stream extraction (typically 120-350ms, no HTML/JS scraping).
+     * Tries multiple mobile/VR clients in priority order, skipping any client in [excludedClients].
+     */
+    suspend fun fetchDirectAudioFormats(
+        videoId: String,
+        cookie: String?,
+        excludedClients: Set<String> = emptySet()
+    ): InnerTubeStreamBundle? = withContext(Dispatchers.IO) {
+        for (spec in PLAYER_CLIENTS) {
+            if (spec.name in excludedClients) continue
+            if (spec.sendCookie && cookie.isNullOrBlank()) continue
+            val bundle = runCatching { requestPlayerFormats(videoId, spec, cookie) }.getOrNull()
+            if (bundle != null && bundle.formats.isNotEmpty()) {
+                return@withContext bundle
+            }
+        }
+        null
+    }
+
+    private fun requestPlayerFormats(
+        videoId: String,
+        spec: PlayerClientSpec,
+        cookie: String?
+    ): InnerTubeStreamBundle? {
+        val payload = buildJsonObject {
+            putJsonObject("context") {
+                putJsonObject("client") {
+                    put("clientName", spec.name)
+                    put("clientVersion", spec.version)
+                    put("hl", "en")
+                    put("gl", "IN")
+                    put("osName", spec.osName)
+                    put("osVersion", spec.osVersion)
+                    spec.deviceMake?.let { put("deviceMake", it) }
+                    spec.deviceModel?.let { put("deviceModel", it) }
+                    spec.androidSdkVersion?.let { put("androidSdkVersion", it) }
+                    cachedVisitorData?.let { put("visitorData", it) }
+                }
+            }
+            put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+        }
+
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val reqBuilder = Request.Builder()
+            .url("${spec.host}/youtubei/v1/player?prettyPrint=false")
+            .post(payload.toString().toRequestBody(mediaType))
+            .addHeader("Content-Type", "application/json")
+            .addHeader("User-Agent", spec.userAgent)
+            .addHeader("X-YouTube-Client-Name", spec.clientIdHeader)
+            .addHeader("X-YouTube-Client-Version", spec.version)
+            .addHeader("Origin", spec.host)
+
+        cachedVisitorData?.let { reqBuilder.addHeader("X-Goog-Visitor-Id", it) }
+        if (spec.sendCookie && !cookie.isNullOrBlank()) {
+            reqBuilder.addHeader("Cookie", cookie)
+            computeSapisidAuthHeader(cookie)?.let { auth ->
+                reqBuilder.addHeader("Authorization", auth)
+                reqBuilder.addHeader("X-Goog-AuthUser", "0")
+            }
+        }
+
+        val root = okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val raw = resp.body?.string() ?: return null
+            json.parseToJsonElement(raw).jsonObject
+        }
+
+        val playStatus = root["playabilityStatus"]?.jsonObject
+            ?.get("status")?.jsonPrimitive?.contentOrNull.orEmpty()
+        if (playStatus.equals("ERROR", ignoreCase = true) ||
+            playStatus.equals("UNPLAYABLE", ignoreCase = true) ||
+            playStatus.equals("LOGIN_REQUIRED", ignoreCase = true)
+        ) {
+            return null
+        }
+
+        val streamingData = root["streamingData"]?.jsonObject ?: return null
+        val adaptive = streamingData["adaptiveFormats"]?.jsonArray.orEmpty()
+        val formats = adaptive.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val url = obj["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val rawMime = obj["mimeType"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            if (!rawMime.startsWith("audio/", ignoreCase = true)) return@mapNotNull null
+
+            val cleanMime = rawMime.substringBefore(";").trim().ifBlank { "audio/mp4" }
+            val isOpus = rawMime.contains("opus", ignoreCase = true) || cleanMime.contains("webm", ignoreCase = true)
+            val isM4a = cleanMime.contains("mp4", ignoreCase = true) || rawMime.contains("mp4a", ignoreCase = true)
+
+            val avgBps = obj["averageBitrate"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+            val bps = obj["bitrate"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+            val chosenBps = if (avgBps > 0) avgBps else bps
+            val kbps = if (chosenBps > 1000) (chosenBps / 1000).coerceAtLeast(32) else 160
+
+            val sampleRate = obj["audioSampleRate"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                ?: if (isOpus) 48_000 else 44_100
+
+            InnerTubeAudioFormat(
+                url = url,
+                mimeType = cleanMime,
+                bitrateKbps = kbps,
+                sampleRateHz = sampleRate,
+                isOpus = isOpus,
+                isM4a = isM4a
+            )
+        }
+
+        if (formats.isEmpty()) return null
+        return InnerTubeStreamBundle(
+            clientName = spec.name,
+            userAgent = spec.userAgent,
+            formats = formats
+        )
+    }
+
+    suspend fun fetchHomeFeed(cookie: String?, maxContinuations: Int = 1): List<EditorialSection> = withContext(Dispatchers.IO) {
         val allSections = mutableListOf<EditorialSection>()
         val firstRoot = postInnerTube("browse", buildContextBody { put("browseId", "FEmusic_home") }, cookie)
             ?: return@withContext emptyList()
@@ -47,7 +194,7 @@ class InnerTubeClient @Inject constructor(
 
         var continuation = extractContinuationToken(firstRoot)
         var page = 0
-        while (!continuation.isNullOrBlank() && page < 2) {
+        while (!continuation.isNullOrBlank() && page < maxContinuations) {
             val contBody = buildContextBody {
                 put("continuation", continuation)
             }
@@ -1072,6 +1219,57 @@ class InnerTubeClient @Inject constructor(
         private const val ORIGIN = "https://music.youtube.com"
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+
+        private val PLAYER_CLIENTS = listOf(
+            PlayerClientSpec(
+                name = "ANDROID_VR",
+                version = "1.60.19",
+                clientIdHeader = "28",
+                userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                deviceMake = "Oculus",
+                deviceModel = "Quest 3",
+                osName = "Android",
+                osVersion = "12L",
+                androidSdkVersion = 32,
+                host = "https://music.youtube.com",
+                sendCookie = false
+            ),
+            PlayerClientSpec(
+                name = "IOS",
+                version = "20.10.4",
+                clientIdHeader = "5",
+                userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                deviceMake = "Apple",
+                deviceModel = "iPhone16,2",
+                osName = "iPhone",
+                osVersion = "18.3.2.22D82",
+                androidSdkVersion = null,
+                host = "https://www.youtube.com",
+                sendCookie = false
+            ),
+            PlayerClientSpec(
+                name = "ANDROID_MUSIC",
+                version = "7.29.52",
+                clientIdHeader = "21",
+                userAgent = "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14) gzip",
+                osName = "Android",
+                osVersion = "14",
+                androidSdkVersion = 34,
+                host = "https://music.youtube.com",
+                sendCookie = true
+            ),
+            PlayerClientSpec(
+                name = "ANDROID",
+                version = "20.10.38",
+                clientIdHeader = "3",
+                userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+                osName = "Android",
+                osVersion = "14",
+                androidSdkVersion = 34,
+                host = "https://www.youtube.com",
+                sendCookie = false
+            )
+        )
 
         private val GENRE_RULES: List<Pair<String, List<String>>> = listOf(
             "Hip-Hop" to listOf("hip hop", "hip-hop", "rap", "rapper", "trap", "drill", "freestyle", "mc ", "cypher", "808"),

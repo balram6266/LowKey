@@ -22,11 +22,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import com.lowkey.music.domain.model.AppTheme
@@ -147,7 +149,7 @@ fun AmbientMeshBackground(
     val densityPx = LocalDensity.current.density
     val cachedBlurEffect = remember(densityPx, isLiquidGlass) {
         if (isLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val blurPx = 58f * densityPx
+            val blurPx = 34f * densityPx
             RenderEffect
                 .createBlurEffect(blurPx, blurPx, Shader.TileMode.MIRROR)
                 .asComposeRenderEffect()
@@ -193,7 +195,8 @@ fun AmbientMeshBackground(
             .fillMaxSize()
             .background(baseCanvasColor)
     ) {
-        Canvas(
+        // Pre-cache brushes keyed on size + animated colors so motion frames allocate zero Brush/List objects
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
@@ -201,94 +204,83 @@ fun AmbientMeshBackground(
                         renderEffect = cachedBlurEffect
                     }
                 }
-        ) {
-            val w = size.width
-            val h = size.height
-            val maxDim = maxOf(w, h)
+                .drawWithCache {
+                    val w = size.width
+                    val h = size.height
+                    val maxDim = maxOf(w, h).coerceAtLeast(1f)
+                    val r1 = maxDim * 0.72f
+                    val r2 = maxDim * 0.80f
+                    val r3 = maxDim * 0.65f
+                    val r4 = maxDim * 0.75f
 
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        deepShadow.copy(alpha = 0.88f),
-                        baseCanvasColor
+                    val bgBrush = Brush.verticalGradient(
+                        colors = listOf(deepShadow.copy(alpha = 0.88f), baseCanvasColor)
                     )
-                )
-            )
+                    val b1 = Brush.radialGradient(
+                        colors = listOf(
+                            primary.copy(alpha = (0.74f * effectiveIntensity).coerceIn(0f, 1f)),
+                            primary.copy(alpha = (0.28f * effectiveIntensity).coerceIn(0f, 1f)),
+                            Color.Transparent
+                        ),
+                        center = Offset.Zero,
+                        radius = r1
+                    )
+                    val b2 = Brush.radialGradient(
+                        colors = listOf(
+                            secondary.copy(alpha = (0.78f * effectiveIntensity).coerceIn(0f, 1f)),
+                            secondary.copy(alpha = (0.22f * effectiveIntensity).coerceIn(0f, 1f)),
+                            Color.Transparent
+                        ),
+                        center = Offset.Zero,
+                        radius = r2
+                    )
+                    val b3 = Brush.radialGradient(
+                        colors = listOf(
+                            tertiary.copy(alpha = (0.44f * effectiveIntensity).coerceIn(0f, 1f)),
+                            tertiary.copy(alpha = (0.14f * effectiveIntensity).coerceIn(0f, 1f)),
+                            Color.Transparent
+                        ),
+                        center = Offset.Zero,
+                        radius = r3
+                    )
+                    val b4 = Brush.radialGradient(
+                        colors = listOf(
+                            deepShadow.copy(alpha = 0.88f),
+                            Color.Transparent
+                        ),
+                        center = Offset.Zero,
+                        radius = r4
+                    )
 
-            val c1 = Offset(
-                x = w * (0.30f + 0.24f * cos(a)),
-                y = h * (0.24f + 0.16f * sin(a * 0.85f))
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        primary.copy(alpha = (0.74f * effectiveIntensity).coerceIn(0f, 1f)),
-                        primary.copy(alpha = (0.28f * effectiveIntensity).coerceIn(0f, 1f)),
-                        Color.Transparent
-                    ),
-                    center = c1,
-                    radius = maxDim * 0.72f
-                ),
-                radius = maxDim * 0.72f,
-                center = c1,
-                blendMode = BlendMode.Screen
-            )
+                    onDrawBehind {
+                        drawRect(brush = bgBrush)
 
-            val c2 = Offset(
-                x = w * (0.76f + 0.20f * sin(b)),
-                y = h * (0.54f + 0.22f * cos(b * 0.9f))
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        secondary.copy(alpha = (0.78f * effectiveIntensity).coerceIn(0f, 1f)),
-                        secondary.copy(alpha = (0.22f * effectiveIntensity).coerceIn(0f, 1f)),
-                        Color.Transparent
-                    ),
-                    center = c2,
-                    radius = maxDim * 0.80f
-                ),
-                radius = maxDim * 0.80f,
-                center = c2,
-                blendMode = BlendMode.Plus
-            )
+                        val c1x = w * (0.30f + 0.24f * cos(a))
+                        val c1y = h * (0.24f + 0.16f * sin(a * 0.85f))
+                        translate(c1x, c1y) {
+                            drawCircle(brush = b1, radius = r1, center = Offset.Zero, blendMode = BlendMode.Screen)
+                        }
 
-            val c3 = Offset(
-                x = w * (0.48f + 0.28f * cos(c + 1.1f)),
-                y = h * (0.78f + 0.14f * sin(c))
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        tertiary.copy(alpha = (0.44f * effectiveIntensity).coerceIn(0f, 1f)),
-                        tertiary.copy(alpha = (0.14f * effectiveIntensity).coerceIn(0f, 1f)),
-                        Color.Transparent
-                    ),
-                    center = c3,
-                    radius = maxDim * 0.65f
-                ),
-                radius = maxDim * 0.65f,
-                center = c3,
-                blendMode = BlendMode.Screen
-            )
+                        val c2x = w * (0.76f + 0.20f * sin(b))
+                        val c2y = h * (0.54f + 0.22f * cos(b * 0.9f))
+                        translate(c2x, c2y) {
+                            drawCircle(brush = b2, radius = r2, center = Offset.Zero, blendMode = BlendMode.Plus)
+                        }
 
-            val c4 = Offset(
-                x = w * (0.22f + 0.18f * sin(a + 2.4f)),
-                y = h * (0.68f + 0.15f * cos(c + 0.7f))
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        deepShadow.copy(alpha = 0.88f),
-                        Color.Transparent
-                    ),
-                    center = c4,
-                    radius = maxDim * 0.75f
-                ),
-                radius = maxDim * 0.75f,
-                center = c4
-            )
-        }
+                        val c3x = w * (0.48f + 0.28f * cos(c + 1.1f))
+                        val c3y = h * (0.78f + 0.14f * sin(c))
+                        translate(c3x, c3y) {
+                            drawCircle(brush = b3, radius = r3, center = Offset.Zero, blendMode = BlendMode.Screen)
+                        }
+
+                        val c4x = w * (0.22f + 0.18f * sin(a + 2.4f))
+                        val c4y = h * (0.68f + 0.15f * cos(c + 0.7f))
+                        translate(c4x, c4y) {
+                            drawCircle(brush = b4, radius = r4, center = Offset.Zero)
+                        }
+                    }
+                }
+        )
 
         Box(
             modifier = Modifier

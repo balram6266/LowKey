@@ -15,6 +15,7 @@ import com.lowkey.music.domain.model.Track
 import com.lowkey.music.player.service.AudioFormatMonitor
 import com.lowkey.music.player.service.LowKeyPlaybackService
 import com.lowkey.music.player.service.RadioProvider
+import com.lowkey.music.player.service.StreamResolver
 import com.lowkey.music.ui.theme.ArtworkPaletteExtractor
 import com.lowkey.music.ui.theme.DynamicTrackPalette
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -47,7 +48,8 @@ data class PlaybackState(
     val isFetchingRadio: Boolean = false,
     val formatInfo: AudioStreamFormatInfo = AudioStreamFormatInfo(),
     val dynamicPalette: DynamicTrackPalette = DynamicTrackPalette.Default,
-    val sleepTimerRemainingMs: Long? = null
+    val sleepTimerRemainingMs: Long? = null,
+    val playbackError: String? = null
 )
 
 @Singleton
@@ -56,6 +58,7 @@ class PlayerController @Inject constructor(
     private val audioFormatMonitor: AudioFormatMonitor,
     private val lowKeyDao: LowKeyDao,
     private val radioProvider: RadioProvider,
+    private val streamResolver: StreamResolver,
     private val preferencesRepository: UserPreferencesRepository
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -73,9 +76,14 @@ class PlayerController @Inject constructor(
     var isJamGuestMode: Boolean = false
 
     private var controller: MediaController? = null
+    private var isConnectingController: Boolean = false
+    private var pendingControllerAction: ((MediaController) -> Unit)? = null
+    private var advanceWhenRadioArrives: Boolean = false
+
     private var positionTickerJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var radioFetchJob: Job? = null
+    private var prewarmJob: Job? = null
     private var activeRadioSeedId: String? = null
     private var lastPaletteArtworkUrl: String? = null
 
@@ -94,6 +102,11 @@ class PlayerController @Inject constructor(
             }
         }
         scope.launch {
+            audioFormatMonitor.playbackError.collectLatest { err ->
+                _state.update { it.copy(playbackError = err) }
+            }
+        }
+        scope.launch {
             preferencesRepository.audioSettings.collectLatest { settings ->
                 _state.update { it.copy(infiniteRadioEnabled = settings.infiniteRadioEnabled) }
             }
@@ -101,19 +114,50 @@ class PlayerController @Inject constructor(
     }
 
     private fun connectController() {
+        if (controller != null || isConnectingController) return
+        isConnectingController = true
         scope.launch {
-            runCatching {
+            try {
                 val token = SessionToken(
                     context,
                     ComponentName(context, LowKeyPlaybackService::class.java)
                 )
-                MediaController.Builder(context, token).buildAsync().await()
-            }.onSuccess { mc ->
+                val mc = MediaController.Builder(context, token)
+                    .setListener(object : MediaController.Listener {
+                        override fun onDisconnected(disconnected: MediaController) {
+                            if (controller === disconnected) {
+                                controller = null
+                            }
+                        }
+                    })
+                    .buildAsync()
+                    .await()
                 controller = mc
                 mc.addListener(controllerListener)
-                syncFromController(mc)
+                val pending = pendingControllerAction
+                pendingControllerAction = null
+                if (pending != null) {
+                    pending(mc)
+                } else {
+                    syncFromController(mc)
+                }
                 startPositionTicker()
+            } catch (_: Throwable) {
+                // Will retry on next user action
+            } finally {
+                isConnectingController = false
             }
+        }
+    }
+
+    private inline fun withController(crossinline action: (MediaController) -> Unit) {
+        val mc = controller
+        if (mc != null && mc.isConnected) {
+            action(mc)
+        } else {
+            controller = null
+            pendingControllerAction = { connected -> action(connected) }
+            connectController()
         }
     }
 
@@ -162,17 +206,22 @@ class PlayerController @Inject constructor(
         }
 
         _positionMs.value = player.currentPosition.coerceAtLeast(0L)
+        val isBufferingNow = player.playbackState == Player.STATE_BUFFERING && player.playWhenReady
         _state.update { prev ->
             prev.copy(
                 currentTrack = currentTrack,
                 queue = items,
                 currentIndex = currentIdx,
                 isPlaying = player.isPlaying,
-                isBuffering = player.playbackState == Player.STATE_BUFFERING,
+                isBuffering = isBufferingNow,
                 durationMs = duration,
                 shuffleEnabled = player.shuffleModeEnabled,
                 repeatMode = player.repeatMode
             )
+        }
+
+        if (currentIdx >= 0 && items.isNotEmpty()) {
+            prewarmQueueAhead(items, currentIdx)
         }
 
         // Seamless Infinite Radio continuation when approaching end of queue (disabled for Jam guests & pure local device tracks)
@@ -182,7 +231,7 @@ class PlayerController @Inject constructor(
             _state.value.infiniteRadioEnabled &&
             currentTrack != null &&
             currentIdx >= 0 &&
-            items.size - currentIdx <= 2 &&
+            items.size - currentIdx <= 3 &&
             !_state.value.isFetchingRadio
         ) {
             appendTasteMatchedRadio(currentTrack, items.map { it.id }.toSet())
@@ -295,10 +344,30 @@ class PlayerController @Inject constructor(
         }
     }
 
+    private fun prewarmQueueAhead(queue: List<Track>, currentIndex: Int) {
+        val upcoming = buildList {
+            for (offset in 1..2) {
+                val track = queue.getOrNull(currentIndex + offset) ?: continue
+                if (!track.id.startsWith("local_ms_") && track.localFilePath.isNullOrBlank() && track.contentUri.isNullOrBlank()) {
+                    audioFormatMonitor.registerTrackHint(track.id, track.title, track.artist)
+                    add(track.id)
+                }
+            }
+        }
+        if (upcoming.isEmpty()) return
+        prewarmJob?.cancel()
+        prewarmJob = scope.launch(Dispatchers.IO) {
+            upcoming.forEach { id ->
+                runCatching { streamResolver.prewarmStream(id) }
+            }
+        }
+    }
+
     private fun cancelPendingRadioFetch() {
         radioFetchJob?.cancel()
         radioFetchJob = null
         activeRadioSeedId = null
+        advanceWhenRadioArrives = false
         _state.update { it.copy(isFetchingRadio = false) }
     }
 
@@ -340,14 +409,30 @@ class PlayerController @Inject constructor(
                         if (fresh.isNotEmpty()) {
                             launch(Dispatchers.IO) {
                                 lowKeyDao.upsertTracksPreservingLocalState(fresh.map { TrackEntity.fromDomain(it) })
+                                fresh.take(2).forEach { nextTrack ->
+                                    audioFormatMonitor.registerTrackHint(nextTrack.id, nextTrack.title, nextTrack.artist)
+                                    runCatching { streamResolver.prewarmStream(nextTrack.id) }
+                                }
                             }
+                            val previousCount = mc.mediaItemCount
+                            val wasEnded = mc.playbackState == Player.STATE_ENDED
+                            val shouldAutoAdvance = advanceWhenRadioArrives || (wasEnded && mc.playWhenReady)
+                            advanceWhenRadioArrives = false
+
                             mc.addMediaItems(fresh.map { it.toMediaItem() })
+
+                            if (shouldAutoAdvance && previousCount in 0 until mc.mediaItemCount) {
+                                mc.seekTo(previousCount, 0L)
+                                mc.prepare()
+                                mc.play()
+                            }
                         }
                     }
                 }
             } finally {
                 if (activeRadioSeedId == seedTrack.id) {
                     activeRadioSeedId = null
+                    advanceWhenRadioArrives = false
                     _state.update { it.copy(isFetchingRadio = false) }
                 }
             }
@@ -357,6 +442,7 @@ class PlayerController @Inject constructor(
     fun playQueue(tracks: List<Track>, startIndex: Int = 0) {
         if (tracks.isEmpty()) return
         cancelPendingRadioFetch()
+        audioFormatMonitor.reportPlaybackError(null)
         val seenIds = HashSet<String>()
         val seenKeys = HashSet<String>()
         val targetStartId = tracks.getOrNull(startIndex)?.id
@@ -367,14 +453,36 @@ class PlayerController @Inject constructor(
         val resolvedStart = deduped.indexOfFirst { it.id == targetStartId }.takeIf { it >= 0 }
             ?: startIndex.coerceIn(0, deduped.lastIndex)
 
+        val targetTrack = deduped[resolvedStart]
+        deduped.forEach { t ->
+            audioFormatMonitor.registerTrackHint(t.id, t.title, t.artist)
+            audioFormatMonitor.registerLocalSource(t.id, t.contentUri, t.localFilePath)
+        }
+
+        // Optimistic immediate UI update so tapping a song feels instantaneous
+        _positionMs.value = 0L
+        _state.update { prev ->
+            prev.copy(
+                currentTrack = targetTrack,
+                queue = deduped,
+                currentIndex = resolvedStart,
+                isBuffering = true,
+                durationMs = targetTrack.durationMs,
+                playbackError = null
+            )
+        }
+
         scope.launch(Dispatchers.IO) {
             lowKeyDao.upsertTracksPreservingLocalState(deduped.map { TrackEntity.fromDomain(it) })
         }
-        val mc = controller ?: return
-        val mediaItems = deduped.map { it.toMediaItem() }
-        mc.setMediaItems(mediaItems, resolvedStart, 0L)
-        mc.prepare()
-        mc.play()
+        prewarmQueueAhead(deduped, resolvedStart - 1)
+
+        withController { mc ->
+            val mediaItems = deduped.map { it.toMediaItem() }
+            mc.setMediaItems(mediaItems, resolvedStart, 0L)
+            mc.prepare()
+            mc.play()
+        }
     }
 
     private fun normalizeTrackKey(track: Track): String {
@@ -382,9 +490,11 @@ class PlayerController @Inject constructor(
             .lowercase()
             .replace(Regex("""\(.*?\)"""), "")
             .replace(Regex("""\[.*?]"""), "")
+            .replace(Regex("""\b(official|video|audio|lyrics|hd|4k)\b"""), "")
             .replace(Regex("""[^a-z0-9]"""), "")
         val cleanArtist = track.artist
             .lowercase()
+            .replace(" - topic", "")
             .substringBefore(",")
             .substringBefore("&")
             .replace(Regex("""[^a-z0-9]"""), "")
@@ -392,9 +502,13 @@ class PlayerController @Inject constructor(
     }
 
     fun enqueueNext(track: Track) {
-        val mc = controller ?: return
-        val insertIdx = (mc.currentMediaItemIndex + 1).coerceAtMost(mc.mediaItemCount)
-        mc.addMediaItem(insertIdx, track.toMediaItem())
+        withController { mc ->
+            val insertIdx = (mc.currentMediaItemIndex + 1).coerceAtMost(mc.mediaItemCount)
+            mc.addMediaItem(insertIdx, track.toMediaItem())
+            scope.launch(Dispatchers.IO) {
+                runCatching { streamResolver.prewarmStream(track.id) }
+            }
+        }
     }
 
     fun moveQueueItem(fromIndex: Int, toIndex: Int) {
@@ -412,22 +526,53 @@ class PlayerController @Inject constructor(
     }
 
     fun jumpToQueueIndex(index: Int) {
-        val mc = controller ?: return
-        if (index in 0 until mc.mediaItemCount) {
-            mc.seekTo(index, 0L)
-            mc.play()
+        audioFormatMonitor.reportPlaybackError(null)
+        withController { mc ->
+            if (index in 0 until mc.mediaItemCount) {
+                mc.seekTo(index, 0L)
+                mc.prepare()
+                mc.play()
+            }
         }
     }
 
     fun togglePlayPause() {
-        val mc = controller ?: return
-        if (mc.isPlaying) mc.pause() else mc.play()
+        audioFormatMonitor.reportPlaybackError(null)
+        withController { mc ->
+            when {
+                mc.playbackState == Player.STATE_IDLE -> {
+                    mc.currentMediaItem?.mediaId?.let { id ->
+                        streamResolver.invalidateStream(id)
+                    }
+                    mc.prepare()
+                    mc.play()
+                }
+                mc.playbackState == Player.STATE_ENDED -> {
+                    mc.seekTo(0L)
+                    mc.prepare()
+                    mc.play()
+                }
+                mc.playWhenReady -> mc.pause()
+                else -> mc.play()
+            }
+        }
     }
 
     fun setPlayWhenReady(play: Boolean) {
-        val mc = controller ?: return
-        if (play && !mc.isPlaying) mc.play()
-        else if (!play && mc.isPlaying) mc.pause()
+        withController { mc ->
+            if (play) {
+                audioFormatMonitor.reportPlaybackError(null)
+                if (mc.playbackState == Player.STATE_IDLE) {
+                    mc.prepare()
+                } else if (mc.playbackState == Player.STATE_ENDED) {
+                    mc.seekTo(0L)
+                    mc.prepare()
+                }
+                mc.play()
+            } else if (mc.playWhenReady || mc.isPlaying) {
+                mc.pause()
+            }
+        }
     }
 
     fun syncFromJam(
@@ -437,17 +582,19 @@ class PlayerController @Inject constructor(
         shouldPlay: Boolean
     ) {
         if (tracks.isEmpty()) return
-        val mc = controller ?: return
-        val safeIdx = startIndex.coerceIn(0, tracks.lastIndex)
-        val mediaItems = tracks.map { it.toMediaItem() }
-        mc.setMediaItems(mediaItems, safeIdx, positionMs.coerceAtLeast(0L))
-        mc.prepare()
-        mc.playWhenReady = shouldPlay
+        withController { mc ->
+            val safeIdx = startIndex.coerceIn(0, tracks.lastIndex)
+            val mediaItems = tracks.map { it.toMediaItem() }
+            mc.setMediaItems(mediaItems, safeIdx, positionMs.coerceAtLeast(0L))
+            mc.prepare()
+            mc.playWhenReady = shouldPlay
+        }
     }
 
     fun appendToQueueEnd(track: Track) {
-        val mc = controller ?: return
-        mc.addMediaItem(track.toMediaItem())
+        withController { mc ->
+            mc.addMediaItem(track.toMediaItem())
+        }
     }
 
     fun seekTo(positionMs: Long) {
@@ -459,22 +606,38 @@ class PlayerController @Inject constructor(
     }
 
     fun skipNext() {
-        val mc = controller ?: return
-        if (mc.hasNextMediaItem()) {
-            mc.seekToNextMediaItem()
-            mc.play()
+        audioFormatMonitor.reportPlaybackError(null)
+        withController { mc ->
+            if (mc.hasNextMediaItem()) {
+                mc.seekToNextMediaItem()
+                if (mc.playbackState == Player.STATE_IDLE) {
+                    mc.prepare()
+                }
+                mc.play()
+            } else if (!isJamGuestMode && _state.value.infiniteRadioEnabled) {
+                val cur = _state.value.currentTrack ?: return@withController
+                advanceWhenRadioArrives = true
+                if (!_state.value.isFetchingRadio) {
+                    appendTasteMatchedRadio(cur, _state.value.queue.map { it.id }.toSet(), forceRadio = true)
+                }
+            }
         }
     }
 
     fun skipPrevious(forcePrevious: Boolean = false) {
-        val mc = controller ?: return
-        if (!forcePrevious && mc.currentPosition > 3_500L) {
-            mc.seekTo(0L)
-        } else if (mc.hasPreviousMediaItem()) {
-            mc.seekToPreviousMediaItem()
-            mc.play()
-        } else {
-            mc.seekTo(0L)
+        audioFormatMonitor.reportPlaybackError(null)
+        withController { mc ->
+            if (!forcePrevious && mc.currentPosition > 3_500L) {
+                mc.seekTo(0L)
+            } else if (mc.hasPreviousMediaItem()) {
+                mc.seekToPreviousMediaItem()
+                if (mc.playbackState == Player.STATE_IDLE) {
+                    mc.prepare()
+                }
+                mc.play()
+            } else {
+                mc.seekTo(0L)
+            }
         }
     }
 
@@ -512,6 +675,7 @@ class PlayerController @Inject constructor(
 
     private fun Track.toMediaItem(): MediaItem {
         audioFormatMonitor.registerLocalSource(id, contentUri, localFilePath)
+        audioFormatMonitor.registerTrackHint(id, title, artist)
         return LowKeyPlaybackService.TrackToMediaItem(
             id = id,
             title = title,

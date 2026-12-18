@@ -115,9 +115,11 @@ class AppUpdateManager @Inject constructor(
             result.onSuccess { latest ->
                 if (latest != null && isNewerVersion(latest.versionName, BuildConfig.VERSION_NAME)) {
                     val lastNotified = runCatching { preferencesRepository.notifiedUpdateTag.first() }.getOrNull()
-                    if (lastNotified != latest.tagName) {
+                    val lastNotifiedAt = runCatching { preferencesRepository.notifiedUpdateAtMs.first() }.getOrDefault(0L)
+                    val now = System.currentTimeMillis()
+                    if (lastNotified != latest.tagName || (now - lastNotifiedAt) >= 24L * 60L * 60L * 1000L) {
                         if (UpdateCheckWorker.postUpdateNotification(context, latest)) {
-                            preferencesRepository.setNotifiedUpdateTag(latest.tagName)
+                            preferencesRepository.setNotifiedUpdateTag(latest.tagName, now)
                         }
                     }
                     val dismissed = if (!manual && !ignoreDismissed) {
@@ -326,7 +328,7 @@ class AppUpdateManager @Inject constructor(
             if (!granted) return
         }
         val builder = NotificationCompat.Builder(context, UpdateCheckWorker.CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_update_notification)
             .setContentTitle("Downloading LowKey ${info.tagName}")
             .setContentText(if (indeterminate) "Downloading APK…" else "$progressPct% complete")
             .setOngoing(true)
@@ -351,43 +353,95 @@ class AppUpdateManager @Inject constructor(
             .header("User-Agent", "LowKey-Music-Android/${BuildConfig.VERSION_NAME}")
             .build()
 
-        okHttpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
-            val raw = response.body?.string() ?: return null
-            val root = json.parseToJsonElement(raw).jsonObject
-            val tagName = root["tag_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val cleanVersion = tagName.removePrefix("v").removePrefix("V").trim()
-            if (cleanVersion.isBlank()) return null
+        val apiResult = runCatching {
+            okHttpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val raw = response.body?.string() ?: return@use null
+                val root = json.parseToJsonElement(raw).jsonObject
+                val tagName = root["tag_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val cleanVersion = tagName.removePrefix("v").removePrefix("V").trim()
+                if (cleanVersion.isBlank()) return@use null
 
-            val title = root["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                .ifBlank { "LowKey Music v$cleanVersion" }
-            val body = root["body"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val htmlUrl = root["html_url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                .ifBlank { RELEASES_PAGE_URL }
+                val title = root["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    .ifBlank { "LowKey Music v$cleanVersion" }
+                val body = root["body"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val htmlUrl = root["html_url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    .ifBlank { RELEASES_PAGE_URL }
 
-            val assets = root["assets"]?.jsonArray.orEmpty().mapNotNull { it.jsonObject }
-            val apkAsset = assets.firstOrNull { asset ->
-                val name = asset["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                name.endsWith(".apk", ignoreCase = true)
+                val assets = root["assets"]?.jsonArray.orEmpty().mapNotNull { it.jsonObject }
+                val apkAsset = assets.firstOrNull { asset ->
+                    val name = asset["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    name.endsWith(".apk", ignoreCase = true)
+                }
+
+                val apkUrl = apkAsset?.get("browser_download_url")?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                val apkName = apkAsset?.get("name")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    .ifBlank { "LowKey-Music-v$cleanVersion.apk" }
+                val apkSize = apkAsset?.get("size")?.jsonPrimitive?.longOrNull ?: 0L
+
+                AppUpdateInfo(
+                    versionName = cleanVersion,
+                    tagName = tagName,
+                    title = title,
+                    releaseNotes = body,
+                    apkDownloadUrl = apkUrl,
+                    apkName = apkName,
+                    apkSizeBytes = apkSize,
+                    htmlUrl = htmlUrl
+                )
             }
+        }.getOrNull()
 
-            val apkUrl = apkAsset?.get("browser_download_url")?.jsonPrimitive?.contentOrNull?.trim()
-                ?.takeIf { it.isNotBlank() }
-            val apkName = apkAsset?.get("name")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                .ifBlank { "LowKey-Music-v$cleanVersion.apk" }
-            val apkSize = apkAsset?.get("size")?.jsonPrimitive?.longOrNull ?: 0L
+        return apiResult ?: fetchLatestReleaseViaWebFallback()
+    }
 
-            return AppUpdateInfo(
-                versionName = cleanVersion,
-                tagName = tagName,
-                title = title,
-                releaseNotes = body,
-                apkDownloadUrl = apkUrl,
-                apkName = apkName,
-                apkSizeBytes = apkSize,
-                htmlUrl = htmlUrl
-            )
+    /**
+     * Unauthenticated GitHub API fallback via web redirect + expanded_assets HTML,
+     * immune to the 60 req/hr shared-IP GitHub REST API rate limit.
+     */
+    private fun fetchLatestReleaseViaWebFallback(): AppUpdateInfo? {
+        val latestReq = Request.Builder()
+            .url("https://github.com/${BuildConfig.GITHUB_REPO}/releases/latest")
+            .header("User-Agent", "LowKey-Music-Android/${BuildConfig.VERSION_NAME}")
+            .build()
+        val tagName = okHttpClient.newCall(latestReq).execute().use { resp ->
+            val finalUrl = resp.request.url.toString()
+            Regex("""/releases/tag/([^/?#]+)""").find(finalUrl)?.groupValues?.getOrNull(1)?.trim()
+        } ?: return null
+
+        val cleanVersion = tagName.removePrefix("v").removePrefix("V").trim()
+        if (cleanVersion.isBlank()) return null
+
+        val assetsUrl = "https://github.com/${BuildConfig.GITHUB_REPO}/releases/expanded_assets/$tagName"
+        val assetsReq = Request.Builder()
+            .url(assetsUrl)
+            .header("User-Agent", "LowKey-Music-Android/${BuildConfig.VERSION_NAME}")
+            .build()
+        val apkHref = runCatching {
+            okHttpClient.newCall(assetsReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val html = resp.body?.string().orEmpty()
+                Regex("""href="([^"]+\.apk)"""").find(html)?.groupValues?.getOrNull(1)
+            }
+        }.getOrNull()
+
+        val apkUrl = apkHref?.let { href ->
+            if (href.startsWith("http")) href else "https://github.com$href"
         }
+        val apkName = apkUrl?.substringAfterLast("/")?.takeIf { it.endsWith(".apk", true) }
+            ?: "LowKey-Music-v$cleanVersion.apk"
+
+        return AppUpdateInfo(
+            versionName = cleanVersion,
+            tagName = tagName,
+            title = "LowKey Music $tagName",
+            releaseNotes = "Update $tagName is available on GitHub Releases.",
+            apkDownloadUrl = apkUrl,
+            apkName = apkName,
+            apkSizeBytes = 0L,
+            htmlUrl = "https://github.com/${BuildConfig.GITHUB_REPO}/releases/tag/$tagName"
+        )
     }
 
     private fun fetchReleaseNotesForTag(tag: String): String? {
@@ -422,11 +476,11 @@ class AppUpdateManager @Inject constructor(
 
         private val DEFAULT_WHATS_NEW_NOTES = """
             ### Highlights in v${BuildConfig.VERSION_NAME}
-            - Public Music Folder Downloads & Unified Offline Library: downloaded tracks save straight into Music/LowKey with embedded artwork & tags, merged with local device audio.
-            - Unified DSP & Spatializer Sync: 10-band EQ, Bass Boost, and Dolby Atmos stay active across both online streams and offline files.
-            - GTA 6 Vice Neon Theme & Exclusive Dark/Glass Toggles: switch between Luminous Liquid Glass, opaque Dark Mode, and animated Vice Neon aesthetics.
-            - Hi-Res Artist Profile: collapsible edge-to-edge hero banner, genre filters, expandable bio, and taste-ranked similar artists.
-            - Editable Profile Photo & Smart GitHub Auto-Updater: custom 512x512 avatar picker, 12-hour update checks, and sanitized changelogs.
+            - Instant Song Playback & Auto-Recovery: fast direct stream engine with multi-client fallback, automatic 403/timeout recovery, and 350ms fast-start buffering so songs play immediately without stalling or pausing.
+            - Pre-Resolved Queue & Seamless Next Song: upcoming tracks pre-resolve in the background for instant transitions and zero-gap Up Next playback.
+            - Smarter Live Recommendations: taste-matched radio blends YouTube Music affinity, listening history, and artist diversity while keeping the next song ready.
+            - Supersmooth 120Hz UI: zero-allocation ambient shader caching, isolated scrubber updates, and instant local-first Home feed loading.
+            - Reliable Update Push Notifications: rich update notifications with changelogs, 24h reminders for older builds, and GitHub rate-limit fallback.
         """.trimIndent()
 
         fun isNewerVersion(remote: String, current: String): Boolean {

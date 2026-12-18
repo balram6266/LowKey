@@ -68,8 +68,12 @@ fun rememberLiquidGlassBackdropState(): LiquidGlassBackdropState {
 /**
  * Marks the background subtree whose rendered pixels are sampled in real time by floating glass pills.
  */
-fun Modifier.liquidGlassBackdropSource(state: LiquidGlassBackdropState): Modifier =
-    this
+fun Modifier.liquidGlassBackdropSource(
+    state: LiquidGlassBackdropState,
+    enabled: Boolean = true
+): Modifier =
+    if (!enabled) this
+    else this
         .onGloballyPositioned { coords ->
             state.sourceOriginInRoot = coords.positionInRoot()
         }
@@ -303,13 +307,17 @@ fun Modifier.liquidGlass(
     val resolvedSheen = sheenAlpha * (0.82f + 0.18f * blurMultiplier)
 
     this
-        .shadow(
-            elevation = shadowElevation,
-            shape = shape,
-            ambientColor = ambientGlowColor.copy(alpha = 0.24f),
-            spotColor = Color.Black.copy(alpha = 0.55f),
-            clip = false
-        )
+        .let { mod ->
+            if (shadowElevation > 0.dp) {
+                mod.shadow(
+                    elevation = shadowElevation,
+                    shape = shape,
+                    ambientColor = ambientGlowColor.copy(alpha = 0.24f),
+                    spotColor = Color.Black.copy(alpha = 0.55f),
+                    clip = false
+                )
+            } else mod
+        }
         .clip(shape)
         .background(resolvedTintColor.copy(alpha = resolvedTintAlpha), shape)
         .drawWithCache {

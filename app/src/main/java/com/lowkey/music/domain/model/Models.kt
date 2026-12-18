@@ -328,7 +328,9 @@ data class StreamSource(
     val sampleRateHz: Int,
     val codecLabel: String,
     val isHiRes: Boolean = false,
-    val qualityTier: AudioQualityTier = AudioQualityTier.MAXIMUM
+    val qualityTier: AudioQualityTier = AudioQualityTier.MAXIMUM,
+    val userAgent: String? = null,
+    val sourceClient: String = "DEFAULT"
 )
 
 data class YtMusicAccount(

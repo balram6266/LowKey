@@ -59,13 +59,16 @@ class UpdateCheckWorker(
         }
 
         val lastNotified = prefs.notifiedUpdateTag.first()
-        if (lastNotified == latest.tagName) {
+        val lastNotifiedAt = prefs.notifiedUpdateAtMs.first()
+        val now = System.currentTimeMillis()
+        val shouldRemind = lastNotified != latest.tagName || (now - lastNotifiedAt) >= REMINDER_INTERVAL_MS
+        if (!shouldRemind) {
             return Result.success()
         }
 
         val posted = postUpdateNotification(applicationContext, latest)
         if (posted) {
-            prefs.setNotifiedUpdateTag(latest.tagName)
+            prefs.setNotifiedUpdateTag(latest.tagName, now)
         }
         return Result.success()
     }
@@ -75,6 +78,7 @@ class UpdateCheckWorker(
         const val UPDATE_NOTIFICATION_ID = 7041
         const val EXTRA_OPEN_UPDATE_DIALOG = "extra_open_update_dialog"
         const val EXTRA_UPDATE_TAG = "extra_update_tag"
+        private const val REMINDER_INTERVAL_MS = 24L * 60L * 60L * 1000L
         private const val UNIQUE_WORK_NAME = "lowkey_periodic_update_check"
         private const val IMMEDIATE_WORK_NAME = "lowkey_immediate_update_check"
 
@@ -100,19 +104,49 @@ class UpdateCheckWorker(
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
+            val summaryLine = buildNotificationSummary(info)
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_update_notification)
                 .setContentTitle("LowKey Music ${info.tagName} Available")
-                .setContentText("Tap to view changelog and download the latest update.")
+                .setContentText(summaryLine)
+                .setStyle(
+                    NotificationCompat.BigTextStyle()
+                        .setBigContentTitle("Update to LowKey Music ${info.tagName}")
+                        .bigText(summaryLine)
+                )
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
+                .addAction(
+                    R.drawable.ic_update_notification,
+                    "Update Now",
+                    pendingIntent
+                )
                 .build()
 
             return runCatching {
                 NotificationManagerCompat.from(context).notify(UPDATE_NOTIFICATION_ID, notification)
                 true
             }.getOrDefault(false)
+        }
+
+        private fun buildNotificationSummary(info: AppUpdateInfo): String {
+            val bullets = ReleaseNotesSanitizer.parse(info.releaseNotes)
+                .mapNotNull { block ->
+                    when (block) {
+                        is ChangelogBlock.Bullet -> "• ${block.text}"
+                        is ChangelogBlock.Paragraph -> block.text
+                        else -> null
+                    }
+                }
+                .take(3)
+            return if (bullets.isNotEmpty()) {
+                "You're on v${BuildConfig.VERSION_NAME}. ${bullets.joinToString(" ")}"
+            } else {
+                "You're on v${BuildConfig.VERSION_NAME}. Tap to install ${info.tagName} with instant playback & latest fixes."
+            }
         }
 
         fun ensureNotificationChannel(context: Context) {
@@ -135,12 +169,12 @@ class UpdateCheckWorker(
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
-            val workRequest = PeriodicWorkRequestBuilder<UpdateCheckWorker>(12, TimeUnit.HOURS)
+            val workRequest = PeriodicWorkRequestBuilder<UpdateCheckWorker>(6, TimeUnit.HOURS)
                 .setConstraints(constraints)
                 .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 UNIQUE_WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 workRequest
             )
         }

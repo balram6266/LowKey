@@ -14,6 +14,7 @@ import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
@@ -43,8 +44,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -62,6 +66,7 @@ class LowKeyPlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private var exoPlayer: ExoPlayer? = null
     private var simpleCache: SimpleCache? = null
+    private val retryCounts = ConcurrentHashMap<String, Int>()
 
     override fun onCreate() {
         super.onCreate()
@@ -86,7 +91,6 @@ class LowKeyPlaybackService : MediaSessionService() {
 
     private fun buildExoPlayer(): ExoPlayer {
         val okHttpFactory = OkHttpDataSource.Factory(okHttpClient)
-            .setUserAgent("com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14)")
 
         val baseUpstream = DefaultDataSource.Factory(this, okHttpFactory)
 
@@ -145,32 +149,40 @@ class LowKeyPlaybackService : MediaSessionService() {
             val uri = dataSpec.uri
             if (uri.scheme == SCHEME_LOWKEY && uri.host == HOST_TRACK) {
                 val trackId = uri.lastPathSegment.orEmpty()
-                val (resolved, isLocal, cacheTierKey) = runBlocking(Dispatchers.IO) {
-                    runCatching {
-                        val dbTrack = lowKeyDao.getTrackById(trackId)
-                        val hint = audioFormatMonitor.getLocalSourceHint(trackId)
-                        val queryLocalUri = uri.getQueryParameter("localUri")
-                        val candidateContent = dbTrack?.contentUri ?: hint?.first ?: queryLocalUri?.takeIf { it.startsWith("content://") }
-                        val candidatePath = dbTrack?.localFilePath ?: hint?.second ?: queryLocalUri?.takeIf { !it.startsWith("content://") }
-                        val localUri = resolvePlayableLocalUri(candidateContent)
-                            ?: resolvePlayableLocalUri(candidatePath)
-                        if (localUri != null) {
-                            val localSource = probeLocalAudioFormat(localUri, candidatePath ?: candidateContent)
-                            audioFormatMonitor.recordResolvedStream(trackId, localSource)
-                            Triple(localUri, true, "OFFLINE")
-                        } else {
-                            val stream = streamResolver.resolveStream(trackId)
-                            if (stream != null) {
-                                audioFormatMonitor.recordResolvedStream(trackId, stream)
-                                Triple(Uri.parse(stream.url), false, stream.qualityTier.name)
-                            } else Triple(uri, false, "DEFAULT")
-                        }
-                    }.getOrDefault(Triple(uri, false, "DEFAULT"))
+                val resolution = runBlocking(Dispatchers.IO) {
+                    val dbTrack = runCatching { lowKeyDao.getTrackById(trackId) }.getOrNull()
+                    val hint = audioFormatMonitor.getLocalSourceHint(trackId)
+                    val queryLocalUri = uri.getQueryParameter("localUri")
+                    val candidateContent = dbTrack?.contentUri ?: hint?.first ?: queryLocalUri?.takeIf { it.startsWith("content://") }
+                    val candidatePath = dbTrack?.localFilePath ?: hint?.second ?: queryLocalUri?.takeIf { !it.startsWith("content://") }
+                    val localUri = resolvePlayableLocalUri(candidateContent)
+                        ?: resolvePlayableLocalUri(candidatePath)
+                    if (localUri != null) {
+                        val localSource = probeLocalAudioFormat(localUri, candidatePath ?: candidateContent)
+                        audioFormatMonitor.recordResolvedStream(trackId, localSource)
+                        ResolvedDataTarget(localUri, isLocal = true, cacheTierKey = "OFFLINE", userAgent = null)
+                    } else {
+                        val stream = withTimeoutOrNull(12_000L) {
+                            streamResolver.resolveStream(trackId)
+                        } ?: throw IOException("Unable to resolve playable audio stream for $trackId")
+                        audioFormatMonitor.recordResolvedStream(trackId, stream)
+                        ResolvedDataTarget(
+                            uri = Uri.parse(stream.url),
+                            isLocal = false,
+                            cacheTierKey = stream.qualityTier.name,
+                            userAgent = stream.userAgent
+                        )
+                    }
                 }
-                dataSpec.buildUpon()
-                    .setUri(resolved)
-                    .setKey(if (isLocal) null else "lowkey_${trackId}_$cacheTierKey")
-                    .build()
+                val builder = dataSpec.buildUpon()
+                    .setUri(resolution.uri)
+                    .setKey(if (resolution.isLocal) null else "lowkey_${trackId}_${resolution.cacheTierKey}")
+                if (!resolution.isLocal) {
+                    builder.setHttpRequestHeaders(
+                        mapOf("User-Agent" to (resolution.userAgent ?: DEFAULT_STREAM_UA))
+                    )
+                }
+                builder.build()
             } else {
                 dataSpec
             }
@@ -181,7 +193,7 @@ class LowKeyPlaybackService : MediaSessionService() {
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
+            .setBufferDurationsMs(12_000, 45_000, 350, 900)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -312,6 +324,13 @@ class LowKeyPlaybackService : MediaSessionService() {
         }
     }
 
+    private data class ResolvedDataTarget(
+        val uri: Uri,
+        val isLocal: Boolean,
+        val cacheTierKey: String,
+        val userAgent: String?
+    )
+
     private val playerListener = object : Player.Listener {
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
             if (audioSessionId != C.AUDIO_SESSION_ID_UNSET) {
@@ -319,8 +338,24 @@ class LowKeyPlaybackService : MediaSessionService() {
             }
         }
 
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_READY) {
+                val activeId = exoPlayer?.currentMediaItem?.mediaId
+                if (!activeId.isNullOrBlank()) {
+                    retryCounts.remove(activeId)
+                }
+                audioFormatMonitor.reportPlaybackError(null)
+            }
+        }
+
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val trackId = mediaItem?.mediaId ?: return
+            val title = mediaItem.mediaMetadata.title?.toString().orEmpty()
+            val artist = mediaItem.mediaMetadata.artist?.toString().orEmpty()
+            if (title.isNotBlank()) {
+                audioFormatMonitor.registerTrackHint(trackId, title, artist)
+            }
+            audioFormatMonitor.reportPlaybackError(null)
             audioFormatMonitor.onActiveTrackChanged(trackId)
             val sessionId = exoPlayer?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
             if (sessionId != C.AUDIO_SESSION_ID_UNSET) {
@@ -328,6 +363,76 @@ class LowKeyPlaybackService : MediaSessionService() {
             }
             serviceScope.launch(Dispatchers.IO) {
                 lowKeyDao.recordPlay(trackId)
+            }
+
+            // Pre-resolve the next 2 tracks in timeline so track transitions & skipNext are instant
+            val player = exoPlayer ?: return
+            val nextIds = buildList {
+                val cur = player.currentMediaItemIndex
+                for (offset in 1..2) {
+                    val idx = cur + offset
+                    if (idx in 0 until player.mediaItemCount) {
+                        val item = player.getMediaItemAt(idx)
+                        val nId = item.mediaId
+                        val nTitle = item.mediaMetadata.title?.toString().orEmpty()
+                        val nArtist = item.mediaMetadata.artist?.toString().orEmpty()
+                        if (nTitle.isNotBlank()) {
+                            audioFormatMonitor.registerTrackHint(nId, nTitle, nArtist)
+                        }
+                        add(nId)
+                    }
+                }
+            }
+            if (nextIds.isNotEmpty()) {
+                serviceScope.launch(Dispatchers.IO) {
+                    nextIds.forEach { nextId ->
+                        runCatching { streamResolver.prewarmStream(nextId) }
+                    }
+                }
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val player = exoPlayer ?: return
+            val currentItem = player.currentMediaItem ?: return
+            val trackId = currentItem.mediaId
+            val failedClient = audioFormatMonitor.getResolvedStream(trackId)?.sourceClient
+            val attempts = (retryCounts[trackId] ?: 0) + 1
+            val idx = player.currentMediaItemIndex.coerceAtLeast(0)
+            val pos = player.currentPosition.coerceAtLeast(0L)
+
+            serviceScope.launch {
+                kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    streamResolver.invalidateStream(trackId, failedClient)
+                    val cache = simpleCache
+                    if (cache != null) {
+                        com.lowkey.music.domain.model.AudioQualityTier.entries.forEach { tier ->
+                            runCatching { cache.removeResource("lowkey_${trackId}_${tier.name}") }
+                        }
+                        runCatching { cache.removeResource("lowkey_${trackId}_DEFAULT") }
+                    }
+                }
+
+                // Make sure player is still on the same failing item before recovering
+                if (player.currentMediaItem?.mediaId != trackId) return@launch
+
+                if (attempts <= 3) {
+                    retryCounts[trackId] = attempts
+                    player.seekTo(idx, pos)
+                    player.prepare()
+                    player.playWhenReady = true
+                } else {
+                    retryCounts.remove(trackId)
+                    if (player.hasNextMediaItem()) {
+                        player.seekToNextMediaItem()
+                        player.prepare()
+                        player.playWhenReady = true
+                    } else {
+                        audioFormatMonitor.reportPlaybackError(
+                            "Couldn't load this song. Tap Play to retry."
+                        )
+                    }
+                }
             }
         }
     }
@@ -408,6 +513,8 @@ class LowKeyPlaybackService : MediaSessionService() {
     companion object {
         const val SCHEME_LOWKEY = "lowkey"
         const val HOST_TRACK = "track"
+        private const val DEFAULT_STREAM_UA =
+            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
         fun buildTrackUri(trackId: String, localUri: String? = null): Uri {
             val builder = Uri.parse("$SCHEME_LOWKEY://$HOST_TRACK/$trackId").buildUpon()

@@ -13,6 +13,8 @@ import javax.inject.Singleton
 interface StreamResolver {
     suspend fun resolveStream(trackId: String): StreamSource?
     suspend fun resolveDownloadStream(trackId: String): StreamSource? = resolveStream(trackId)
+    suspend fun prewarmStream(trackId: String) {}
+    fun invalidateStream(trackId: String, failedClient: String? = null) {}
 }
 
 interface RadioProvider {
@@ -24,8 +26,12 @@ class AudioFormatMonitor @Inject constructor() {
     private val _formatInfo = MutableStateFlow(AudioStreamFormatInfo())
     val formatInfo: StateFlow<AudioStreamFormatInfo> = _formatInfo.asStateFlow()
 
+    private val _playbackError = MutableStateFlow<String?>(null)
+    val playbackError: StateFlow<String?> = _playbackError.asStateFlow()
+
     private val resolvedStreams = ConcurrentHashMap<String, StreamSource>()
     private val localSourceHints = ConcurrentHashMap<String, Pair<String?, String?>>()
+    private val trackHints = ConcurrentHashMap<String, Pair<String, String>>()
 
     fun registerLocalSource(trackId: String, contentUri: String?, localFilePath: String?) {
         if (!contentUri.isNullOrBlank() || !localFilePath.isNullOrBlank()) {
@@ -33,7 +39,23 @@ class AudioFormatMonitor @Inject constructor() {
         }
     }
 
+    fun registerTrackHint(trackId: String, title: String, artist: String) {
+        if (trackId.isNotBlank() && title.isNotBlank()) {
+            trackHints[trackId] = title to artist
+        }
+    }
+
+    fun getTrackHint(trackId: String): Pair<String, String>? = trackHints[trackId]
+
     fun getLocalSourceHint(trackId: String): Pair<String?, String?>? = localSourceHints[trackId]
+
+    fun clearResolvedStream(trackId: String) {
+        resolvedStreams.remove(trackId)
+    }
+
+    fun reportPlaybackError(message: String?) {
+        _playbackError.value = message
+    }
 
     @Volatile
     var activeTrackId: String? = null

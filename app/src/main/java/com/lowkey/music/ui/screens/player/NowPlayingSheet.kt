@@ -264,22 +264,18 @@ private fun MiniPlayerProgressStrip(
         (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
-    Box(
+    Canvas(
         modifier = Modifier
             .fillMaxWidth()
             .height(2.5.dp)
-            .background(Color.White.copy(alpha = 0.08f))
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(progress)
-                .height(2.5.dp)
-                .background(
-                    Brush.horizontalGradient(
-                        listOf(accentColor, Color.White)
-                    )
-                )
-        )
+        drawRect(color = Color.White.copy(alpha = 0.08f))
+        if (progress > 0f) {
+            drawRect(
+                brush = Brush.horizontalGradient(listOf(accentColor, Color.White)),
+                size = Size(width = size.width * progress, height = size.height)
+            )
+        }
     }
 }
 
@@ -618,15 +614,24 @@ fun NowPlayingFullScreen(
                     }
                 }
 
-                // Custom Scrub Bar
-                val scrubberPosMs by viewModel.positionMs.collectAsStateWithLifecycle()
-                LiquidScrubberBar(
-                    positionMs = scrubberPosMs,
+                // Custom Scrub Bar (isolated state collection avoids recomposing NowPlayingFullScreen every 200ms)
+                NowPlayingScrubberSection(
+                    positionMsFlow = viewModel.positionMs,
                     durationMs = playback.durationMs,
                     isPlaying = playback.isPlaying,
                     onSeek = viewModel::seekTo,
                     modifier = Modifier.padding(top = 6.dp, bottom = 4.dp)
                 )
+
+                playback.playbackError?.let { errMsg ->
+                    Text(
+                        text = errMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LowKeyColors.CrimsonGlow,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1289,4 +1294,22 @@ private fun SleepTimerSheet(
             }
         }
     }
+}
+
+@Composable
+private fun NowPlayingScrubberSection(
+    positionMsFlow: kotlinx.coroutines.flow.StateFlow<Long>,
+    durationMs: Long,
+    isPlaying: Boolean,
+    onSeek: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val scrubberPosMs by positionMsFlow.collectAsStateWithLifecycle()
+    LiquidScrubberBar(
+        positionMs = scrubberPosMs,
+        durationMs = durationMs,
+        isPlaying = isPlaying,
+        onSeek = onSeek,
+        modifier = modifier
+    )
 }

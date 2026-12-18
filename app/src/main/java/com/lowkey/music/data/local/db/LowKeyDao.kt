@@ -25,6 +25,9 @@ interface LowKeyDao {
     @Query("SELECT * FROM tracks WHERE id = :trackId LIMIT 1")
     suspend fun getTrackById(trackId: String): TrackEntity?
 
+    @Query("SELECT * FROM tracks WHERE id IN (:trackIds)")
+    suspend fun getTracksByIds(trackIds: List<String>): List<TrackEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertTrack(track: TrackEntity)
 
@@ -60,8 +63,13 @@ interface LowKeyDao {
     @Transaction
     suspend fun upsertTracksPreservingLocalState(tracks: List<TrackEntity>) {
         if (tracks.isEmpty()) return
+        val existingById = tracks.map { it.id }
+            .distinct()
+            .chunked(500)
+            .flatMap { chunk -> getTracksByIds(chunk) }
+            .associateBy { it.id }
         val merged = tracks.map { track ->
-            val existing = getTrackById(track.id)
+            val existing = existingById[track.id]
             if (existing == null) {
                 track
             } else {

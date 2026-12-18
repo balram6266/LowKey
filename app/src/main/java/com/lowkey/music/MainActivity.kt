@@ -127,12 +127,17 @@ class MainActivity : ComponentActivity() {
                 != PackageManager.PERMISSION_GRANTED
             ) {
                 permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                UpdateCheckWorker.triggerImmediateCheck(this)
             }
-        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                permissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else {
+            UpdateCheckWorker.triggerImmediateCheck(this)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    permissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
             }
         }
 
@@ -296,11 +301,11 @@ private fun LowKeyRootApp(
             val hasMiniPlayer = playback.currentTrack != null
             val bottomPadding = if (hasMiniPlayer) 186.dp else 116.dp
 
-            // Real-time backdrop source: ambient color mesh + active screen content
+            // Real-time backdrop source: ambient color mesh + active screen content (paused when full player covers screen)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .liquidGlassBackdropSource(backdropState)
+                    .liquidGlassBackdropSource(backdropState, enabled = !isPlayerExpanded)
             ) {
                 AmbientMeshBackground(
                     palette = playback.dynamicPalette,

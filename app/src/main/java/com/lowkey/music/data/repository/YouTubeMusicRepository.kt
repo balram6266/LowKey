@@ -10,8 +10,10 @@ import com.lowkey.music.data.local.db.LowKeyDao
 import com.lowkey.music.data.local.db.PlaylistEntity
 import com.lowkey.music.data.local.db.PlaylistTrackCrossRef
 import com.lowkey.music.data.local.db.TrackEntity
+import com.lowkey.music.data.local.prefs.AudioSettings
 import com.lowkey.music.data.local.prefs.UserPreferencesRepository
 import com.lowkey.music.data.remote.youtube.InnerTubeClient
+import com.lowkey.music.data.remote.youtube.NewPipeDownloader
 import com.lowkey.music.domain.model.AlbumSummary
 import com.lowkey.music.domain.model.ArtistProfile
 import com.lowkey.music.domain.model.ArtistSummary
@@ -25,10 +27,14 @@ import com.lowkey.music.domain.model.SearchFilter
 import com.lowkey.music.domain.model.SearchResults
 import com.lowkey.music.domain.model.StreamSource
 import com.lowkey.music.domain.model.Track
+import com.lowkey.music.player.service.AudioFormatMonitor
 import com.lowkey.music.player.service.RadioProvider
 import com.lowkey.music.player.service.StreamResolver
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.awaitClose
@@ -38,7 +44,9 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.schabi.newpipe.extractor.MediaFormat
@@ -60,14 +68,50 @@ class YouTubeMusicRepository @Inject constructor(
     private val innerTubeClient: InnerTubeClient,
     private val lowKeyDao: LowKeyDao,
     private val preferencesRepository: UserPreferencesRepository,
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val audioFormatMonitor: AudioFormatMonitor
 ) : StreamResolver, RadioProvider {
 
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private data class CachedStream(val source: StreamSource, val expiresAtMs: Long)
+    private data class CachedRadio(val tracks: List<Track>, val expiresAtMs: Long)
+
     private val streamCache = ConcurrentHashMap<String, CachedStream>()
+    private val inFlightStreams = ConcurrentHashMap<String, CompletableDeferred<StreamSource?>>()
+    private val failedClientsByTrack = ConcurrentHashMap<String, MutableSet<String>>()
+
+    private val radioCache = ConcurrentHashMap<String, CachedRadio>()
+    private val inFlightRadio = ConcurrentHashMap<String, CompletableDeferred<List<Track>>>()
+
+    @Volatile
+    private var latestAudioSettings: AudioSettings = AudioSettings()
+
+    @Volatile
+    private var hasLoadedAudioSettings: Boolean = false
+
+    @Volatile
+    private var latestCookieHeader: String? = null
 
     @Volatile
     private var cachedMoodGenreEndpoints: List<InnerTubeClient.MoodGenreEndpoint>? = null
+
+    @Volatile
+    private var cachedHomeSections: List<EditorialSection>? = null
+
+    init {
+        repoScope.launch {
+            preferencesRepository.audioSettings.collect { settings ->
+                latestAudioSettings = settings
+                hasLoadedAudioSettings = true
+            }
+        }
+        repoScope.launch {
+            preferencesRepository.ytMusicAccount.collect { account ->
+                latestCookieHeader = account.cookieHeader
+            }
+        }
+    }
 
     val likedTracks: Flow<List<Track>> = lowKeyDao.observeLikedTracks().map { list -> list.map { it.toDomain() } }
     val downloadedTracks: Flow<List<Track>> = lowKeyDao.observeDownloadedTracks().map { list -> list.map { it.toDomain() } }
@@ -75,55 +119,260 @@ class YouTubeMusicRepository @Inject constructor(
     val playlists: Flow<List<PlaylistSummary>> = lowKeyDao.observePlaylists().map { list -> list.map { it.toDomain() } }
     val favoriteArtists: Flow<List<FavoriteArtist>> = lowKeyDao.observeFavoriteArtists().map { list -> list.map { it.toDomain() } }
 
+    private suspend fun currentAudioSettings(): AudioSettings {
+        if (hasLoadedAudioSettings) return latestAudioSettings
+        return preferencesRepository.audioSettings.first().also {
+            latestAudioSettings = it
+            hasLoadedAudioSettings = true
+        }
+    }
+
+    override fun invalidateStream(trackId: String, failedClient: String?) {
+        AudioQualityTier.entries.forEach { tier ->
+            streamCache.remove("${trackId}_${tier.name}")
+        }
+        audioFormatMonitor.clearResolvedStream(trackId)
+        if (!failedClient.isNullOrBlank()) {
+            failedClientsByTrack
+                .computeIfAbsent(trackId) { ConcurrentHashMap.newKeySet() }
+                .add(failedClient)
+        }
+    }
+
+    override suspend fun prewarmStream(trackId: String) {
+        if (trackId.isBlank() || trackId.startsWith("local_ms_")) return
+        val settings = currentAudioSettings()
+        val tier = if (isOnWifi()) settings.wifiQuality else settings.mobileQuality
+        val cacheKey = "${trackId}_${tier.name}"
+        val now = System.currentTimeMillis()
+        if (streamCache[cacheKey]?.let { it.expiresAtMs > now } == true) return
+        runCatching {
+            withTimeoutOrNull(6_000L) {
+                resolveStream(trackId)
+            }
+        }
+    }
+
     override suspend fun resolveStream(trackId: String): StreamSource? = withContext(Dispatchers.IO) {
-        val settings = preferencesRepository.audioSettings.first()
+        if (trackId.isBlank()) return@withContext null
+        val settings = currentAudioSettings()
         val tier = if (isOnWifi()) settings.wifiQuality else settings.mobileQuality
         val cacheKey = "${trackId}_${tier.name}"
         val now = System.currentTimeMillis()
         streamCache[cacheKey]?.takeIf { it.expiresAtMs > now }?.let { return@withContext it.source }
 
-        val watchUrl = "https://music.youtube.com/watch?v=$trackId"
-        val streamInfo = runCatching {
-            StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
-        }.getOrNull() ?: return@withContext null
-
-        val audioStreams = streamInfo.audioStreams
-            .filter { !it.content.isNullOrBlank() }
-        if (audioStreams.isEmpty()) return@withContext null
-
-        val selected = selectAudioStreamForTier(audioStreams, tier) ?: return@withContext null
-        val isOpus = selected.format == MediaFormat.WEBMA_OPUS || selected.codec.orEmpty().contains("opus", true)
-        val bitrate = normalizeKbps(selected)
-        val codecLabel = when {
-            bitrate >= 300 -> "ULTRA ${bitrate.coerceAtMost(326)}K"
-            bitrate >= 230 -> "${if (isOpus) "OPUS" else "AAC"} ${bitrate}K"
-            isOpus && bitrate >= 120 -> "OPUS ${bitrate}K"
-            isOpus -> "OPUS ${bitrate}K"
-            else -> "AAC ${bitrate}K"
+        val newDeferred = CompletableDeferred<StreamSource?>()
+        val existing = inFlightStreams.putIfAbsent(cacheKey, newDeferred)
+        if (existing != null) {
+            return@withContext existing.await()
         }
 
-        val source = StreamSource(
+        try {
+            val resolved = resolveStreamInternal(trackId, tier)
+            if (resolved != null) {
+                val expiry = computeUrlExpiryMs(resolved.url, now)
+                streamCache[cacheKey] = CachedStream(resolved, expiry)
+            }
+            newDeferred.complete(resolved)
+            resolved
+        } catch (t: Throwable) {
+            newDeferred.complete(null)
+            null
+        } finally {
+            inFlightStreams.remove(cacheKey, newDeferred)
+        }
+    }
+
+    private suspend fun resolveStreamInternal(
+        trackId: String,
+        tier: AudioQualityTier
+    ): StreamSource? {
+        val excluded = failedClientsByTrack[trackId]?.toSet().orEmpty()
+        val cookie = latestCookieHeader ?: preferencesRepository.ytMusicAccount.first().cookieHeader
+
+        // 1. Fast path: Direct InnerTube /player API (ANDROID_VR -> IOS -> ANDROID_MUSIC -> ANDROID)
+        val innerTubeStream = resolveViaInnerTube(trackId, tier, cookie, excluded)
+        if (innerTubeStream != null) return innerTubeStream
+
+        // 2. Fallback: NewPipeExtractor (try www.youtube.com first, then music.youtube.com)
+        if ("NEWPIPE_YT" !in excluded) {
+            val npYt = resolveViaNewPipe("https://www.youtube.com/watch?v=$trackId", tier, "NEWPIPE_YT")
+            if (npYt != null) return npYt
+        }
+        if ("NEWPIPE_YTM" !in excluded) {
+            val npYtm = resolveViaNewPipe("https://music.youtube.com/watch?v=$trackId", tier, "NEWPIPE_YTM")
+            if (npYtm != null) return npYtm
+        }
+
+        // 3. Rescue fallback: if this specific videoId is restricted/unplayable, resolve an alternate playable videoId by title+artist
+        if ("RESCUE_SEARCH" !in excluded) {
+            val hint = audioFormatMonitor.getTrackHint(trackId)
+                ?: lowKeyDao.getTrackById(trackId)?.let { it.title to it.artist }
+            if (hint != null && hint.first.isNotBlank()) {
+                val query = "${hint.first} ${hint.second}".trim()
+                val candidates = runCatching {
+                    innerTubeClient.search(query, SearchFilter.SONGS, cookie).tracks
+                }.getOrDefault(emptyList())
+                    .filter { it.id.isNotBlank() && it.id != trackId }
+                    .take(3)
+                for (alt in candidates) {
+                    val altStream = resolveViaInnerTube(alt.id, tier, cookie, emptySet())
+                        ?: resolveViaNewPipe("https://www.youtube.com/watch?v=${alt.id}", tier, "RESCUE_SEARCH")
+                    if (altStream != null) {
+                        return altStream.copy(sourceClient = "RESCUE_SEARCH")
+                    }
+                }
+            }
+        }
+
+        return null
+    }
+
+    private suspend fun resolveViaInnerTube(
+        videoId: String,
+        tier: AudioQualityTier,
+        cookie: String?,
+        excludedClients: Set<String>
+    ): StreamSource? {
+        val bundle = runCatching {
+            innerTubeClient.fetchDirectAudioFormats(videoId, cookie, excludedClients)
+        }.getOrNull() ?: return null
+
+        val selected = selectInnerTubeFormatForTier(bundle.formats, tier) ?: return null
+        val codecLabel = formatCodecLabel(selected.bitrateKbps, selected.isOpus)
+        return StreamSource(
+            url = selected.url,
+            mimeType = selected.mimeType,
+            bitrateKbps = selected.bitrateKbps,
+            sampleRateHz = selected.sampleRateHz,
+            codecLabel = codecLabel,
+            isHiRes = selected.bitrateKbps >= 250 || tier == AudioQualityTier.MAXIMUM,
+            qualityTier = tier,
+            userAgent = bundle.userAgent,
+            sourceClient = bundle.clientName
+        )
+    }
+
+    private fun resolveViaNewPipe(
+        watchUrl: String,
+        tier: AudioQualityTier,
+        clientTag: String
+    ): StreamSource? {
+        val streamInfo = runCatching {
+            StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
+        }.getOrNull() ?: return null
+
+        val audioStreams = streamInfo.audioStreams.filter { !it.content.isNullOrBlank() }
+        if (audioStreams.isEmpty()) return null
+
+        val selected = selectAudioStreamForTier(audioStreams, tier) ?: return null
+        val isOpus = selected.format == MediaFormat.WEBMA_OPUS || selected.codec.orEmpty().contains("opus", true)
+        val bitrate = normalizeKbps(selected)
+        return StreamSource(
             url = selected.content,
             mimeType = selected.format?.mimeType ?: if (isOpus) "audio/webm" else "audio/mp4",
             bitrateKbps = bitrate,
             sampleRateHz = if (isOpus) 48_000 else 44_100,
-            codecLabel = codecLabel,
+            codecLabel = formatCodecLabel(bitrate, isOpus),
             isHiRes = bitrate >= 250 || tier == AudioQualityTier.MAXIMUM,
-            qualityTier = tier
+            qualityTier = tier,
+            userAgent = NewPipeDownloader.USER_AGENT,
+            sourceClient = clientTag
         )
-        streamCache[cacheKey] = CachedStream(source, now + 4 * 60 * 60 * 1000L)
-        source
+    }
+
+    private fun formatCodecLabel(bitrate: Int, isOpus: Boolean): String = when {
+        bitrate >= 300 -> "ULTRA ${bitrate.coerceAtMost(326)}K"
+        bitrate >= 230 -> "${if (isOpus) "OPUS" else "AAC"} ${bitrate}K"
+        isOpus -> "OPUS ${bitrate}K"
+        else -> "AAC ${bitrate}K"
+    }
+
+    private fun computeUrlExpiryMs(url: String, nowMs: Long): Long {
+        val defaultExpiry = nowMs + 3 * 60 * 60 * 1000L
+        val expireSec = Regex("""[?&]expire=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            ?: return defaultExpiry
+        val urlExpiryMs = (expireSec * 1_000L) - 120_000L
+        return if (urlExpiryMs > nowMs + 60_000L) minOf(defaultExpiry, urlExpiryMs) else defaultExpiry
+    }
+
+    private fun selectInnerTubeFormatForTier(
+        formats: List<InnerTubeClient.InnerTubeAudioFormat>,
+        tier: AudioQualityTier
+    ): InnerTubeClient.InnerTubeAudioFormat? {
+        if (formats.isEmpty()) return null
+        return when (tier) {
+            AudioQualityTier.MAXIMUM -> {
+                val underCap = formats.filter { it.bitrateKbps <= 326 }
+                val pool = underCap.ifEmpty { formats }
+                pool.sortedWith(
+                    compareByDescending<InnerTubeClient.InnerTubeAudioFormat> { it.bitrateKbps }
+                        .thenByDescending { it.isOpus }
+                ).firstOrNull()
+            }
+            AudioQualityTier.STUDIO_256 -> {
+                val highPool = formats.filter { it.bitrateKbps >= 192 }
+                if (highPool.isNotEmpty()) {
+                    highPool.minByOrNull { kotlin.math.abs(it.bitrateKbps - 256) }
+                } else {
+                    formats.sortedWith(
+                        compareByDescending<InnerTubeClient.InnerTubeAudioFormat> { it.isM4a }
+                            .thenByDescending { it.bitrateKbps }
+                    ).firstOrNull()
+                }
+            }
+            AudioQualityTier.HIGH -> {
+                val midPool = formats.filter { it.bitrateKbps in 96..192 }
+                val pool = midPool.ifEmpty { formats }
+                pool.sortedWith(
+                    compareBy<InnerTubeClient.InnerTubeAudioFormat> { kotlin.math.abs(it.bitrateKbps - 160) }
+                        .thenByDescending { it.isOpus }
+                ).firstOrNull()
+            }
+            AudioQualityTier.LOW -> {
+                formats.sortedWith(
+                    compareBy<InnerTubeClient.InnerTubeAudioFormat> { kotlin.math.abs(it.bitrateKbps - 64) }
+                        .thenBy { it.bitrateKbps }
+                ).firstOrNull()
+            }
+        }
     }
 
     override suspend fun resolveDownloadStream(trackId: String): StreamSource? = withContext(Dispatchers.IO) {
-        val downloadTier = preferencesRepository.audioSettings.first().downloadQuality
-        val watchUrl = "https://music.youtube.com/watch?v=$trackId"
+        val downloadTier = currentAudioSettings().downloadQuality
+        val cookie = latestCookieHeader ?: preferencesRepository.ytMusicAccount.first().cookieHeader
+
+        // Fast InnerTube M4A stream resolution first
+        val bundle = runCatching {
+            innerTubeClient.fetchDirectAudioFormats(trackId, cookie)
+        }.getOrNull()
+        if (bundle != null && bundle.formats.isNotEmpty()) {
+            val m4aPool = bundle.formats.filter { it.isM4a }.ifEmpty { bundle.formats }
+            val selected = selectInnerTubeFormatForTier(m4aPool, downloadTier)
+                ?: m4aPool.maxByOrNull { it.bitrateKbps }
+            if (selected != null) {
+                val label = if (selected.isOpus) "OPUS ${selected.bitrateKbps}K" else "AAC ${selected.bitrateKbps}K"
+                return@withContext StreamSource(
+                    url = selected.url,
+                    mimeType = selected.mimeType,
+                    bitrateKbps = selected.bitrateKbps,
+                    sampleRateHz = selected.sampleRateHz,
+                    codecLabel = label,
+                    isHiRes = selected.bitrateKbps >= 250 || downloadTier == AudioQualityTier.MAXIMUM,
+                    qualityTier = downloadTier,
+                    userAgent = bundle.userAgent,
+                    sourceClient = bundle.clientName
+                )
+            }
+        }
+
+        val watchUrl = "https://www.youtube.com/watch?v=$trackId"
         val streamInfo = runCatching {
             StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
         }.getOrNull() ?: return@withContext resolveStream(trackId)
 
         val audioStreams = streamInfo.audioStreams.filter { !it.content.isNullOrBlank() }
-        if (audioStreams.isEmpty()) return@withContext null
+        if (audioStreams.isEmpty()) return@withContext resolveStream(trackId)
 
         // Prefer M4A / AAC matching the user's Download Quality tier for universal MediaStore + Files visibility
         val m4aStreams = audioStreams.filter {
@@ -145,7 +394,9 @@ class YouTubeMusicRepository @Inject constructor(
             sampleRateHz = if (isOpus) 48_000 else 44_100,
             codecLabel = codecLabel,
             isHiRes = bitrate >= 250 || downloadTier == AudioQualityTier.MAXIMUM,
-            qualityTier = downloadTier
+            qualityTier = downloadTier,
+            userAgent = NewPipeDownloader.USER_AGENT,
+            sourceClient = "NEWPIPE_YT"
         )
     }
 
@@ -199,44 +450,220 @@ class YouTubeMusicRepository @Inject constructor(
         seedTrack: Track,
         excludeIds: Set<String>
     ): List<Track> = withContext(Dispatchers.IO) {
-        val cookie = preferencesRepository.ytMusicAccount.first().cookieHeader
+        val now = System.currentTimeMillis()
+        val cached = radioCache[seedTrack.id]?.takeIf { it.expiresAtMs > now }
+        if (cached != null) {
+            return@withContext filterExcludedRadio(cached.tracks, seedTrack.id, excludeIds)
+        }
 
-        // Layer 1: YouTube Music RDAMVM Radio Mix
-        val radioAmvm = runCatching {
-            innerTubeClient.fetchUpNextRadio(seedTrack.id, cookie, "RDAMVM")
-        }.getOrDefault(emptyList())
-            .filterNot { it.id in excludeIds || it.id == seedTrack.id }
-        if (radioAmvm.isNotEmpty()) return@withContext radioAmvm
+        val deferred = CompletableDeferred<List<Track>>()
+        val existing = inFlightRadio.putIfAbsent(seedTrack.id, deferred)
+        if (existing != null) {
+            val shared = existing.await()
+            return@withContext filterExcludedRadio(shared, seedTrack.id, excludeIds)
+        }
 
-        // Layer 2: YouTube RD Auto-Mix
-        val radioRd = runCatching {
-            innerTubeClient.fetchUpNextRadio(seedTrack.id, cookie, "RD")
-        }.getOrDefault(emptyList())
-            .filterNot { it.id in excludeIds || it.id == seedTrack.id }
-        if (radioRd.isNotEmpty()) return@withContext radioRd
-
-        // Layer 3: NewPipeExtractor YouTube Related Streams
-        val relatedTracks = runCatching {
-            val info = StreamInfo.getInfo(ServiceList.YouTube, "https://music.youtube.com/watch?v=${seedTrack.id}")
-            info.relatedItems.filterIsInstance<StreamInfoItem>().mapNotNull { item ->
-                val vid = extractVideoId(item.url)
-                if (vid.isBlank() || vid == seedTrack.id || vid in excludeIds) null
-                else Track(
-                    id = vid,
-                    title = item.name.orEmpty(),
-                    artist = item.uploaderName.orEmpty().ifBlank { seedTrack.artist },
-                    durationMs = (item.duration.coerceAtLeast(0L)) * 1_000L,
-                    artworkUrl = item.thumbnails.maxByOrNull { it.width }?.url
-                )
+        try {
+            val ranked = buildTasteMatchedRadioInternal(seedTrack)
+            if (ranked.isNotEmpty()) {
+                radioCache[seedTrack.id] = CachedRadio(ranked, now + 10 * 60_000L)
             }
-        }.getOrDefault(emptyList())
-        if (relatedTracks.isNotEmpty()) return@withContext relatedTracks
+            deferred.complete(ranked)
+            filterExcludedRadio(ranked, seedTrack.id, excludeIds)
+        } catch (t: Throwable) {
+            deferred.complete(emptyList())
+            emptyList()
+        } finally {
+            inFlightRadio.remove(seedTrack.id, deferred)
+        }
+    }
 
-        // Layer 4: Artist + Track Style Search Fallback
-        val fallbackQuery = "${seedTrack.artist} ${seedTrack.title.substringBefore("(").trim()}".trim()
-        search(fallbackQuery, SearchFilter.SONGS).tracks
-            .filterNot { it.id in excludeIds || it.id == seedTrack.id }
-            .take(20)
+    private fun filterExcludedRadio(
+        tracks: List<Track>,
+        seedId: String,
+        excludeIds: Set<String>
+    ): List<Track> = tracks.filterNot { it.id == seedId || it.id in excludeIds }
+
+    private suspend fun buildTasteMatchedRadioInternal(seedTrack: Track): List<Track> = coroutineScope {
+        val cookie = latestCookieHeader ?: preferencesRepository.ytMusicAccount.first().cookieHeader
+
+        val isYtId = seedTrack.id.matches(Regex("""^[0-9A-Za-z_-]{11}$"""))
+        val effectiveSeedId = if (isYtId) {
+            seedTrack.id
+        } else {
+            val cleanQuery = "${cleanTitleForRadio(seedTrack.title)} ${seedTrack.artist.substringBefore(",").trim()}".trim()
+            runCatching {
+                innerTubeClient.search(cleanQuery, SearchFilter.SONGS, cookie).tracks.firstOrNull()?.id
+            }.getOrNull()
+        }
+
+        val favArtistsDeferred = async { runCatching { lowKeyDao.observeFavoriteArtists().first() }.getOrDefault(emptyList()) }
+        val likedDeferred = async { runCatching { lowKeyDao.observeLikedTracks().first() }.getOrDefault(emptyList()) }
+        val historyDeferred = async { runCatching { lowKeyDao.observeListeningHistory(25).first() }.getOrDefault(emptyList()) }
+
+        val rawCandidates = mutableListOf<Track>()
+
+        if (!effectiveSeedId.isNullOrBlank()) {
+            // Layer 1: YouTube Music RDAMVM Radio Mix (best ML match for current song's mood/era/language)
+            val radioAmvm = runCatching {
+                innerTubeClient.fetchUpNextRadio(effectiveSeedId, cookie, "RDAMVM")
+            }.getOrDefault(emptyList())
+            rawCandidates += radioAmvm
+
+            // Layer 2: Supplement with RD Auto-Mix if RDAMVM is sparse
+            if (rawCandidates.size < 12) {
+                val radioRd = runCatching {
+                    innerTubeClient.fetchUpNextRadio(effectiveSeedId, cookie, "RD")
+                }.getOrDefault(emptyList())
+                rawCandidates += radioRd
+            }
+
+            // Layer 3: NewPipe Related Streams fallback if InnerTube radio returned very few tracks
+            if (rawCandidates.size < 6) {
+                val relatedTracks = runCatching {
+                    val info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$effectiveSeedId")
+                    info.relatedItems.filterIsInstance<StreamInfoItem>().mapNotNull { item ->
+                        val vid = extractVideoId(item.url)
+                        if (vid.isBlank() || vid == effectiveSeedId) null
+                        else Track(
+                            id = vid,
+                            title = item.name.orEmpty(),
+                            artist = item.uploaderName.orEmpty().ifBlank { seedTrack.artist },
+                            durationMs = (item.duration.coerceAtLeast(0L)) * 1_000L,
+                            artworkUrl = item.thumbnails.maxByOrNull { it.width }?.url
+                        )
+                    }
+                }.getOrDefault(emptyList())
+                rawCandidates += relatedTracks
+            }
+        }
+
+        // Layer 4: Artist + Mood Search Fallback if still sparse
+        if (rawCandidates.size < 8) {
+            val primaryArtist = seedTrack.artist.split(",", "&", "•", "feat.", "ft.").firstOrNull()?.trim().orEmpty()
+            val fallbackQuery = if (primaryArtist.isNotBlank() && !primaryArtist.equals("Unknown Artist", true)) {
+                "$primaryArtist top songs"
+            } else {
+                cleanTitleForRadio(seedTrack.title)
+            }
+            if (fallbackQuery.isNotBlank()) {
+                val searched = runCatching {
+                    innerTubeClient.search(fallbackQuery, SearchFilter.SONGS, cookie).tracks
+                }.getOrDefault(emptyList())
+                    .ifEmpty { searchWithNewPipeFallback(fallbackQuery, SearchFilter.SONGS).tracks }
+                rawCandidates += searched
+            }
+        }
+
+        val favArtistNames = favArtistsDeferred.await().map { it.name.lowercase() }.toSet()
+        val likedTracks = likedDeferred.await()
+        val historyTracks = historyDeferred.await()
+
+        val userArtistAffinity = (likedTracks + historyTracks)
+            .map { it.artist.substringBefore(",").trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .groupingBy { it }
+            .eachCount()
+
+        val seedTitleLower = seedTrack.title.lowercase()
+        val seedPrimaryArtist = seedTrack.artist.split(",", "&", "•").firstOrNull()?.trim()?.lowercase().orEmpty()
+        val seedGenres = InnerTubeClient.inferGenres("${seedTrack.title} ${seedTrack.album.orEmpty()} ${seedTrack.artist}").toSet()
+        val seedIsEditOrRemix = listOf("slowed", "reverb", "lofi", "remix", "8d", "karaoke", "live", "unplugged")
+            .any { seedTitleLower.contains(it) }
+        val seedNormKey = normalizeRadioKey(seedTrack)
+
+        val seenIds = hashSetOf(seedTrack.id).apply {
+            if (!effectiveSeedId.isNullOrBlank()) add(effectiveSeedId)
+        }
+        val seenKeys = hashSetOf(seedNormKey)
+
+        val filtered = rawCandidates.mapIndexedNotNull { originalIdx, candidate ->
+            if (candidate.id.isBlank() || candidate.title.isBlank()) return@mapIndexedNotNull null
+            if (!seenIds.add(candidate.id)) return@mapIndexedNotNull null
+
+            val normKey = normalizeRadioKey(candidate)
+            if (!seenKeys.add(normKey)) return@mapIndexedNotNull null
+
+            // Filter out full-album compilations, long podcasts, or ultra-short clips
+            if (candidate.durationMs in 1L..25_000L) return@mapIndexedNotNull null
+            if (seedTrack.durationMs <= 600_000L && candidate.durationMs > 660_000L) return@mapIndexedNotNull null
+
+            // Filter noisy uploads unless user intentionally played that style
+            val tLower = candidate.title.lowercase()
+            if (!seedIsEditOrRemix && (
+                    tLower.contains("8d audio") ||
+                        tLower.contains("karaoke") ||
+                        tLower.contains("reaction") ||
+                        tLower.contains("tutorial") ||
+                        tLower.contains("1 hour") ||
+                        tLower.contains("slowed + reverb")
+                    )
+            ) {
+                return@mapIndexedNotNull null
+            }
+
+            // Compute blended score: preserve YouTube ML rank while elevating taste & seed match
+            val rankScore = (40.0 - originalIdx * 0.85).coerceAtLeast(2.0)
+            val candArtistLower = candidate.artist.split(",", "&", "•").firstOrNull()?.trim()?.lowercase().orEmpty()
+            var bonus = 0.0
+            if (candArtistLower.isNotBlank()) {
+                if (candArtistLower == seedPrimaryArtist) bonus += 4.5
+                if (candArtistLower in favArtistNames) bonus += 4.0
+                bonus += ((userArtistAffinity[candArtistLower] ?: 0) * 0.8).coerceAtMost(4.0)
+            }
+            val candGenres = InnerTubeClient.inferGenres("${candidate.title} ${candidate.album.orEmpty()} ${candidate.artist}")
+            if (candGenres.any { it in seedGenres }) bonus += 3.0
+
+            candidate to (rankScore + bonus)
+        }.sortedByDescending { it.second }.map { it.first }
+
+        // Diversity pass: prevent >2 consecutive songs from the exact same artist right in Up Next
+        diversifyArtistOrder(filtered).take(25)
+    }
+
+    private fun diversifyArtistOrder(tracks: List<Track>): List<Track> {
+        if (tracks.size <= 3) return tracks
+        val remaining = tracks.toMutableList()
+        val result = ArrayList<Track>(tracks.size)
+        var lastArtist = ""
+        var consecutiveCount = 0
+
+        while (remaining.isNotEmpty()) {
+            val pickIdx = remaining.indexOfFirst { track ->
+                val a = track.artist.substringBefore(",").trim().lowercase()
+                !(a.isNotBlank() && a == lastArtist && consecutiveCount >= 1)
+            }.takeIf { it >= 0 } ?: 0
+
+            val chosen = remaining.removeAt(pickIdx)
+            val chosenArtist = chosen.artist.substringBefore(",").trim().lowercase()
+            if (chosenArtist.isNotBlank() && chosenArtist == lastArtist) {
+                consecutiveCount++
+            } else {
+                lastArtist = chosenArtist
+                consecutiveCount = 1
+            }
+            result += chosen
+        }
+        return result
+    }
+
+    private fun cleanTitleForRadio(title: String): String = title
+        .replace(Regex("""\(.*?\)"""), "")
+        .replace(Regex("""\[.*?]"""), "")
+        .replace(Regex("""\b(official|video|audio|lyrics|hd|4k)\b""", RegexOption.IGNORE_CASE), "")
+        .trim()
+
+    private fun normalizeRadioKey(track: Track): String {
+        val cleanTitle = cleanTitleForRadio(track.title)
+            .lowercase()
+            .replace(Regex("""[^a-z0-9]"""), "")
+        val cleanArtist = track.artist
+            .lowercase()
+            .replace(" - topic", "")
+            .substringBefore(",")
+            .substringBefore("&")
+            .replace(Regex("""[^a-z0-9]"""), "")
+        return "$cleanTitle|$cleanArtist"
     }
 
     suspend fun getFreshRecommendations(): EditorialSection? = withContext(Dispatchers.IO) {
@@ -433,17 +860,54 @@ class YouTubeMusicRepository @Inject constructor(
     fun observePlaylistTracksFlow(playlistId: String): Flow<List<Track>> =
         lowKeyDao.observePlaylistTracks(playlistId).map { list -> list.map { it.toDomain() } }
 
+    suspend fun getQuickLocalHomeFeed(): List<EditorialSection> = withContext(Dispatchers.IO) {
+        cachedHomeSections?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
+        val history = runCatching { lowKeyDao.observeListeningHistory(16).first().map { it.toDomain() } }.getOrDefault(emptyList())
+        val liked = runCatching { lowKeyDao.observeLikedTracks().first().map { it.toDomain() } }.getOrDefault(emptyList())
+        val forgotten = runCatching { lowKeyDao.observeForgottenFavorites(14).first().map { it.toDomain() } }.getOrDefault(emptyList())
+        buildList {
+            if (history.isNotEmpty()) {
+                add(
+                    EditorialSection(
+                        id = "quick_picks_local",
+                        title = "Quick Picks",
+                        subtitle = "Instant picks from your rotation",
+                        items = (history + liked).distinctBy { it.id }.take(12)
+                    )
+                )
+                add(
+                    EditorialSection(
+                        id = "listen_again",
+                        title = "Listen Again",
+                        subtitle = "Your recent rotation",
+                        items = history
+                    )
+                )
+            }
+            if (forgotten.isNotEmpty()) {
+                add(
+                    EditorialSection(
+                        id = "forgotten_favorites",
+                        title = "Forgotten Favorites",
+                        subtitle = "Deep cuts you kept on repeat",
+                        items = forgotten
+                    )
+                )
+            }
+        }
+    }
+
     suspend fun getEditorialHomeFeed(
         forceRefresh: Boolean = false,
         previousQuickPickIds: Set<String> = emptySet()
     ): List<EditorialSection> = withContext(Dispatchers.IO) {
         coroutineScope {
-            val cookie = preferencesRepository.ytMusicAccount.first().cookieHeader
+            val cookie = latestCookieHeader ?: preferencesRepository.ytMusicAccount.first().cookieHeader
             val historyDeferred = async { lowKeyDao.observeListeningHistory(18).first().map { it.toDomain() } }
             val likedDeferred = async { lowKeyDao.observeLikedTracks().first().map { it.toDomain() } }
             val forgottenDeferred = async { lowKeyDao.observeForgottenFavorites(14).first().map { it.toDomain() } }
             val favArtistsDeferred = async { lowKeyDao.observeFavoriteArtists().first() }
-            val remoteDeferred = async { runCatching { innerTubeClient.fetchHomeFeed(cookie) }.getOrDefault(emptyList()) }
+            val remoteDeferred = async { runCatching { innerTubeClient.fetchHomeFeed(cookie, maxContinuations = 1) }.getOrDefault(emptyList()) }
             val chartsDeferred = async { runCatching { innerTubeClient.fetchTrendingCharts(cookie) }.getOrDefault(emptyList()) }
             val reelsDeferred = async { runCatching { getTrendingOnReels(ReelsCategory.ALL) }.getOrDefault(emptyList()) }
 
@@ -465,10 +929,29 @@ class YouTubeMusicRepository @Inject constructor(
                     .ifEmpty { searchWithNewPipeFallback("bollywood remix songs", SearchFilter.SONGS).tracks }
             }
 
+            // Start personalized recommendations in parallel using fast Room queries
             val history = historyDeferred.await()
             val likedDomain = likedDeferred.await()
             val forgotten = forgottenDeferred.await()
             val favArtists = favArtistsDeferred.await()
+
+            val seedPool = (history + likedDomain + forgotten).distinctBy { it.id }
+            val topSeeds = if (forceRefresh && seedPool.size > 2) seedPool.shuffled().take(2) else seedPool.take(2)
+            val personalizedRecsDeferred = async {
+                if (topSeeds.isEmpty() && favArtists.isEmpty()) emptyList()
+                else {
+                    val radioResults = topSeeds.map { seed ->
+                        async { runCatching { getTasteMatchedRadio(seed, if (forceRefresh) previousQuickPickIds else emptySet()) }.getOrDefault(emptyList()) }
+                    }
+                    val artistResults = favArtists.shuffled().take(2).map { artist ->
+                        async { runCatching { search("${artist.name} top songs", SearchFilter.SONGS).tracks.take(6) }.getOrDefault(emptyList()) }
+                    }
+                    (radioResults.awaitAll().flatten() + artistResults.awaitAll().flatten())
+                        .distinctBy { it.id }
+                        .filterNot { t -> topSeeds.any { it.id == t.id } }
+                }
+            }
+
             val remoteSections = remoteDeferred.await()
             val chartTracks = chartsDeferred.await()
             val reelsTracks = reelsDeferred.await()
@@ -476,6 +959,7 @@ class YouTubeMusicRepository @Inject constructor(
             val (mixPlaylists, mixTracks) = mixesDeferred.await()
             val coverTracks = coversDeferred.await()
             val remixTracks = remixesDeferred.await()
+            val recPool = personalizedRecsDeferred.await()
 
             val result = mutableListOf<EditorialSection>()
 
@@ -483,6 +967,9 @@ class YouTubeMusicRepository @Inject constructor(
             val quickPickPool = buildList {
                 remoteSections.flatMap { it.items }.forEach { add(it) }
                 if (forceRefresh || size < 12) {
+                    addAll(trendingTracks)
+                }
+                if (size < 10) {
                     val freshQuery = listOf(
                         "top hindi hits 2026",
                         "indian indie pop trending",
@@ -491,7 +978,6 @@ class YouTubeMusicRepository @Inject constructor(
                         "punjabi hits trending"
                     ).random()
                     addAll(searchWithNewPipeFallback(freshQuery, SearchFilter.SONGS).tracks)
-                    addAll(trendingTracks)
                 }
             }.distinctBy { it.id }
 
@@ -514,34 +1000,19 @@ class YouTubeMusicRepository @Inject constructor(
             }
 
             // Extraordinary Multi-Seed Personalized Recommendations (History + Likes + Favorite Artists)
-            val seedPool = (history + likedDomain + forgotten).distinctBy { it.id }
-            val topSeeds = if (forceRefresh && seedPool.size > 2) seedPool.shuffled().take(2) else seedPool.take(2)
-            if (topSeeds.isNotEmpty() || favArtists.isNotEmpty()) {
-                val recPool = coroutineScope {
-                    val radioResults = topSeeds.map { seed ->
-                        async { runCatching { getTasteMatchedRadio(seed, if (forceRefresh) previousQuickPickIds else emptySet()) }.getOrDefault(emptyList()) }
-                    }
-                    val artistResults = favArtists.shuffled().take(2).map { artist ->
-                        async { runCatching { search("${artist.name} top songs", SearchFilter.SONGS).tracks.take(6) }.getOrDefault(emptyList()) }
-                    }
-                    (radioResults.awaitAll().flatten() + artistResults.awaitAll().flatten())
-                        .distinctBy { it.id }
-                        .filterNot { t -> topSeeds.any { it.id == t.id } }
-                }
+            if (recPool.isNotEmpty()) {
                 val recs = (if (forceRefresh) recPool.shuffled() else recPool).take(16)
-                if (recs.isNotEmpty()) {
-                    val subtitle = when {
-                        topSeeds.isNotEmpty() -> "Inspired by ${topSeeds.first().title} & your taste"
-                        favArtists.isNotEmpty() -> "Because you listen to ${favArtists.first().name}"
-                        else -> "Personalized for you"
-                    }
-                    result += EditorialSection(
-                        id = "recommended_for_you_${topSeeds.firstOrNull()?.id ?: "taste"}",
-                        title = "Recommended For You",
-                        subtitle = subtitle,
-                        items = recs
-                    )
+                val subtitle = when {
+                    topSeeds.isNotEmpty() -> "Inspired by ${topSeeds.first().title} & your taste"
+                    favArtists.isNotEmpty() -> "Because you listen to ${favArtists.first().name}"
+                    else -> "Personalized for you"
                 }
+                result += EditorialSection(
+                    id = "recommended_for_you_${topSeeds.firstOrNull()?.id ?: "taste"}",
+                    title = "Recommended For You",
+                    subtitle = subtitle,
+                    items = recs
+                )
             }
 
             // Trending on Reels — Latest Instagram viral hits, cover mixes & remixes
@@ -621,6 +1092,9 @@ class YouTubeMusicRepository @Inject constructor(
 
             val usedTitles = result.map { it.title }.toSet()
             remoteSections.filterNot { it.title in usedTitles }.take(5).forEach { result += it }
+            if (result.isNotEmpty()) {
+                cachedHomeSections = result
+            }
             result
         }
     }
@@ -657,8 +1131,13 @@ class YouTubeMusicRepository @Inject constructor(
         lastPlayedAtFn: ((Int) -> Long)? = null
     ) {
         if (tracks.isEmpty()) return
+        val existingById = tracks.map { it.id }
+            .distinct()
+            .chunked(500)
+            .flatMap { chunk -> lowKeyDao.getTracksByIds(chunk) }
+            .associateBy { it.id }
         val entities = tracks.mapIndexed { idx, t ->
-            val existing = lowKeyDao.getTrackById(t.id)
+            val existing = existingById[t.id]
             TrackEntity(
                 id = t.id,
                 title = t.title,

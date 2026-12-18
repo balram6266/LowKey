@@ -85,6 +85,12 @@ class HomeViewModel @Inject constructor(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     init {
+        viewModelScope.launch {
+            val localQuick = runCatching { repository.getQuickLocalHomeFeed() }.getOrDefault(emptyList())
+            if (localQuick.isNotEmpty() && _uiState.value.sections.isEmpty()) {
+                _uiState.update { it.copy(sections = localQuick) }
+            }
+        }
         refresh(forceRefresh = false)
         observeCurrentlyPlayingForRecommendations()
         observeConnectivityForAutoRefresh()
@@ -118,6 +124,7 @@ class HomeViewModel @Inject constructor(
                 .distinctUntilChanged { a, b -> a?.id == b?.id }
                 .collectLatest { currentTrack ->
                     if (currentTrack == null) return@collectLatest
+                    kotlinx.coroutines.delay(200L)
                     val recs = runCatching {
                         repository.getTasteMatchedRadio(currentTrack)
                     }.getOrDefault(emptyList()).take(14)

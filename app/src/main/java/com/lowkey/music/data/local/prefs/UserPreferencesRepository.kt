@@ -69,6 +69,7 @@ class UserPreferencesRepository @Inject constructor(
 
         val DISMISSED_UPDATE_VERSION = stringPreferencesKey("dismissed_update_version")
         val NOTIFIED_UPDATE_TAG = stringPreferencesKey("notified_update_tag")
+        val NOTIFIED_UPDATE_AT = longPreferencesKey("notified_update_at")
         val LAST_SEEN_VERSION_CODE = intPreferencesKey("last_seen_version_code")
 
         val DOWNLOAD_QUALITY = stringPreferencesKey("download_quality")
@@ -135,6 +136,10 @@ class UserPreferencesRepository @Inject constructor(
 
     val notifiedUpdateTag: Flow<String?> = context.lowKeyDataStore.data.map { prefs ->
         prefs[Keys.NOTIFIED_UPDATE_TAG]?.takeIf { it.isNotBlank() }
+    }
+
+    val notifiedUpdateAtMs: Flow<Long> = context.lowKeyDataStore.data.map { prefs ->
+        prefs[Keys.NOTIFIED_UPDATE_AT] ?: 0L
     }
 
     val lastSeenVersionCode: Flow<Int> = context.lowKeyDataStore.data.map { prefs ->
@@ -285,10 +290,15 @@ class UserPreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setNotifiedUpdateTag(tag: String?) {
+    suspend fun setNotifiedUpdateTag(tag: String?, timestampMs: Long = System.currentTimeMillis()) {
         context.lowKeyDataStore.edit { prefs ->
-            if (tag.isNullOrBlank()) prefs.remove(Keys.NOTIFIED_UPDATE_TAG)
-            else prefs[Keys.NOTIFIED_UPDATE_TAG] = tag
+            if (tag.isNullOrBlank()) {
+                prefs.remove(Keys.NOTIFIED_UPDATE_TAG)
+                prefs.remove(Keys.NOTIFIED_UPDATE_AT)
+            } else {
+                prefs[Keys.NOTIFIED_UPDATE_TAG] = tag
+                prefs[Keys.NOTIFIED_UPDATE_AT] = timestampMs
+            }
         }
     }
 

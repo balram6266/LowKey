@@ -94,11 +94,20 @@ fun AppUpdateDialog(
     val palette = LocalDynamicPalette.current
     val context = LocalContext.current
 
+    val isDownloading = state is AppUpdateState.Downloading
     Dialog(
         onDismissRequest = {
-            if (state is AppUpdateState.Available) onLater(state.info) else onCancel()
+            when (state) {
+                is AppUpdateState.Available -> onLater(state.info)
+                is AppUpdateState.Downloading -> Unit // Only explicit Cancel stops active download
+                else -> onCancel()
+            }
         },
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = !isDownloading,
+            dismissOnClickOutside = !isDownloading
+        )
     ) {
         Column(
             modifier = Modifier
@@ -281,6 +290,20 @@ fun AppUpdateDialog(
 
                 is AppUpdateState.Downloading -> {
                     val pct = (state.progress * 100).toInt().coerceIn(0, 100)
+                    val speedStr = formatSpeed(state.speedBytesPerSec)
+                    val sizeDetail = buildString {
+                        if (state.totalBytes > 0L) {
+                            append(formatApkSize(state.downloadedBytes))
+                            append(" / ")
+                            append(formatApkSize(state.totalBytes))
+                        } else if (state.downloadedBytes > 0L) {
+                            append(formatApkSize(state.downloadedBytes))
+                        }
+                        if (speedStr.isNotBlank()) {
+                            if (isNotEmpty()) append(" • ")
+                            append(speedStr)
+                        }
+                    }
                     Text(
                         text = "Downloading Update…",
                         style = MaterialTheme.typography.headlineMedium,
@@ -291,6 +314,13 @@ fun AppUpdateDialog(
                         style = LowKeyTextStyles.TabularBadge,
                         color = palette.tertiaryAccent
                     )
+                    if (sizeDetail.isNotBlank()) {
+                        Text(
+                            text = sizeDetail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LowKeyColors.InkSecondary
+                        )
+                    }
                     LinearProgressIndicator(
                         progress = { state.progress },
                         color = palette.tertiaryAccent,
@@ -342,7 +372,7 @@ fun AppUpdateDialog(
 
                 is AppUpdateState.Error -> {
                     Text(
-                        text = "Update Check Failed",
+                        text = "Update Failed",
                         style = MaterialTheme.typography.headlineMedium,
                         color = LowKeyColors.InkPrimary
                     )
@@ -351,21 +381,30 @@ fun AppUpdateDialog(
                         style = MaterialTheme.typography.bodyMedium,
                         color = LowKeyColors.InkSecondary
                     )
+                    val retryTarget = state.retryInfo
                     DialogActionButtons(
                         cancelLabel = "Cancel",
-                        confirmLabel = if (state.fallbackUrl != null) "Open GitHub" else null,
+                        confirmLabel = when {
+                            retryTarget != null -> "Retry"
+                            state.fallbackUrl != null -> "Open GitHub"
+                            else -> null
+                        },
                         onCancel = onCancel,
                         onConfirm = {
-                            state.fallbackUrl?.let { url ->
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        }
-                                    )
+                            if (retryTarget != null) {
+                                onUpdate(retryTarget)
+                            } else {
+                                state.fallbackUrl?.let { url ->
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
                                 }
+                                onCancel()
                             }
-                            onCancel()
                         }
                     )
                 }
@@ -564,4 +603,13 @@ private fun formatApkSize(bytes: Long): String {
     if (bytes <= 0L) return ""
     val mb = bytes / (1024.0 * 1024.0)
     return String.format(Locale.US, "%.1f MB", mb)
+}
+
+private fun formatSpeed(bytesPerSec: Long): String {
+    if (bytesPerSec <= 0L) return ""
+    return if (bytesPerSec >= 1024L * 1024L) {
+        String.format(Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
+    } else {
+        String.format(Locale.US, "%d KB/s", (bytesPerSec / 1024L).coerceAtLeast(1L))
+    }
 }

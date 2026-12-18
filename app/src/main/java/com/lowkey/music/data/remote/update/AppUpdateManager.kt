@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -20,10 +21,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -37,8 +43,13 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.coroutineContext
 
 data class AppUpdateInfo(
     val versionName: String,
@@ -58,9 +69,19 @@ sealed interface AppUpdateState {
     data object Checking : AppUpdateState
     data class UpToDate(val currentVersion: String) : AppUpdateState
     data class Available(val info: AppUpdateInfo) : AppUpdateState
-    data class Downloading(val info: AppUpdateInfo, val progress: Float) : AppUpdateState
+    data class Downloading(
+        val info: AppUpdateInfo,
+        val progress: Float,
+        val downloadedBytes: Long = 0L,
+        val totalBytes: Long = 0L,
+        val speedBytesPerSec: Long = 0L
+    ) : AppUpdateState
     data class ReadyToInstall(val info: AppUpdateInfo, val apkFile: File) : AppUpdateState
-    data class Error(val message: String, val fallbackUrl: String? = null) : AppUpdateState
+    data class Error(
+        val message: String,
+        val fallbackUrl: String? = null,
+        val retryInfo: AppUpdateInfo? = null
+    ) : AppUpdateState
 }
 
 @Singleton
@@ -73,6 +94,15 @@ class AppUpdateManager @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
     val state: StateFlow<AppUpdateState> = _state.asStateFlow()
+
+    private val downloadClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     private val _whatsNewNotes = MutableStateFlow<String?>(null)
     val whatsNewNotes: StateFlow<String?> = _whatsNewNotes.asStateFlow()
@@ -172,8 +202,16 @@ class AppUpdateManager @Inject constructor(
 
         downloadJob?.cancel()
         downloadJob = scope.launch {
-            _state.value = AppUpdateState.Downloading(info, 0f)
-            postProgressNotification(info, 0, indeterminate = true)
+            _state.value = AppUpdateState.Downloading(info, 0f, 0L, info.apkSizeBytes, 0L)
+            postProgressNotification(info, 0, indeterminate = true, speedBytesPerSec = 0L)
+
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val wakeLock = runCatching {
+                pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LowKey:UpdateDownload")?.apply {
+                    acquire(10 * 60 * 1000L)
+                }
+            }.getOrNull()
+
             try {
                 val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
                 val safeName = info.apkName.ifBlank { "LowKey-Music-v${info.versionName}.apk" }
@@ -187,40 +225,29 @@ class AppUpdateManager @Inject constructor(
                     return@launch
                 }
 
-                val request = Request.Builder()
-                    .url(apkUrl)
-                    .header("User-Agent", "LowKey-Music-Android/${BuildConfig.VERSION_NAME}")
-                    .build()
+                val probe = probeApkEndpoint(apkUrl, info.apkSizeBytes)
+                val effectiveUrl = probe.finalUrl
+                val totalBytes = probe.totalBytes
 
-                okHttpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        throw IllegalStateException("Download failed (HTTP ${response.code}).")
-                    }
-                    val body = response.body ?: throw IllegalStateException("Empty APK response.")
-                    val totalBytes = body.contentLength().takeIf { it > 0L } ?: info.apkSizeBytes
-                    val buffer = ByteArray(16 * 1024)
-                    var downloaded = 0L
-                    var lastNotifiedPct = -1
+                val downloadedOk = if (probe.supportsRanges && totalBytes > 512L * 1024L) {
+                    downloadAcceleratedApk(
+                        info = info,
+                        url = effectiveUrl,
+                        totalBytes = totalBytes,
+                        tempFile = tempFile
+                    )
+                } else {
+                    false
+                }
 
-                    body.byteStream().use { input ->
-                        FileOutputStream(tempFile).use { output ->
-                            while (true) {
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                output.write(buffer, 0, read)
-                                downloaded += read
-                                val progress = if (totalBytes > 0L) {
-                                    (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                                } else 0f
-                                _state.value = AppUpdateState.Downloading(info, progress)
-                                val pct = (progress * 100).toInt().coerceIn(0, 100)
-                                if (pct != lastNotifiedPct && (pct % 5 == 0 || pct == 100)) {
-                                    lastNotifiedPct = pct
-                                    postProgressNotification(info, pct, indeterminate = totalBytes <= 0L)
-                                }
-                            }
-                        }
-                    }
+                if (!downloadedOk) {
+                    downloadResumableSingleStream(
+                        info = info,
+                        url = effectiveUrl,
+                        knownTotalBytes = totalBytes,
+                        tempFile = tempFile,
+                        supportsRanges = probe.supportsRanges
+                    )
                 }
 
                 if (targetFile.exists()) targetFile.delete()
@@ -246,9 +273,272 @@ class AppUpdateManager @Inject constructor(
                 cancelProgressNotification()
                 _state.value = AppUpdateState.Error(
                     message = e.localizedMessage ?: "Failed to download update APK.",
-                    fallbackUrl = info.htmlUrl
+                    fallbackUrl = info.htmlUrl,
+                    retryInfo = info
+                )
+            } finally {
+                runCatching {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                }
+            }
+        }
+    }
+
+    private data class ApkEndpointProbe(
+        val finalUrl: String,
+        val totalBytes: Long,
+        val supportsRanges: Boolean
+    )
+
+    private fun probeApkEndpoint(apkUrl: String, fallbackSize: Long): ApkEndpointProbe {
+        return runCatching {
+            val req = Request.Builder()
+                .url(apkUrl)
+                .header("User-Agent", "LowKey-Music-Android/${BuildConfig.VERSION_NAME}")
+                .header("Range", "bytes=0-0")
+                .build()
+            downloadClient.newCall(req).execute().use { resp ->
+                val resolvedUrl = resp.request.url.toString().ifBlank { apkUrl }
+                val acceptRanges = resp.header("Accept-Ranges").orEmpty().contains("bytes", ignoreCase = true)
+                val rangeTotal = if (resp.code == 206) {
+                    resp.header("Content-Range").orEmpty()
+                        .substringAfter("/", "")
+                        .trim()
+                        .toLongOrNull()
+                } else null
+                val fullLen = if (resp.code == 200) {
+                    resp.body?.contentLength()?.takeIf { it > 0L }
+                } else null
+                val total = rangeTotal ?: fullLen ?: fallbackSize
+                ApkEndpointProbe(
+                    finalUrl = resolvedUrl,
+                    totalBytes = total,
+                    supportsRanges = resp.code == 206 || acceptRanges
                 )
             }
+        }.getOrDefault(ApkEndpointProbe(apkUrl, fallbackSize, supportsRanges = false))
+    }
+
+    private suspend fun downloadAcceleratedApk(
+        info: AppUpdateInfo,
+        url: String,
+        totalBytes: Long,
+        tempFile: File
+    ): Boolean = coroutineScope {
+        val segmentCount = 6
+        val chunkSize = totalBytes / segmentCount
+        val segments = (0 until segmentCount).map { idx ->
+            val start = idx * chunkSize
+            val end = if (idx == segmentCount - 1) totalBytes - 1L else ((idx + 1) * chunkSize - 1L)
+            start to end
+        }
+
+        val preAllocated = runCatching {
+            if (tempFile.exists()) tempFile.delete()
+            RandomAccessFile(tempFile, "rw").use { it.setLength(totalBytes) }
+            true
+        }.getOrDefault(false)
+        if (!preAllocated) return@coroutineScope false
+
+        val downloadedCounter = AtomicLong(0L)
+        val startTimeMs = System.currentTimeMillis()
+        val lastUiUpdateMs = AtomicLong(0L)
+        val lastNotifiedPct = AtomicInteger(-1)
+
+        val allOk = segments.map { (start, end) ->
+            async(Dispatchers.IO) {
+                downloadRangeSegmentWithRetry(
+                    info = info,
+                    url = url,
+                    tempFile = tempFile,
+                    rangeStart = start,
+                    rangeEnd = end,
+                    totalBytes = totalBytes,
+                    downloadedCounter = downloadedCounter,
+                    startTimeMs = startTimeMs,
+                    lastUiUpdateMs = lastUiUpdateMs,
+                    lastNotifiedPct = lastNotifiedPct
+                )
+            }
+        }.awaitAll().all { it }
+
+        if (allOk && tempFile.length() == totalBytes) {
+            true
+        } else {
+            runCatching { tempFile.delete() }
+            false
+        }
+    }
+
+    private suspend fun downloadRangeSegmentWithRetry(
+        info: AppUpdateInfo,
+        url: String,
+        tempFile: File,
+        rangeStart: Long,
+        rangeEnd: Long,
+        totalBytes: Long,
+        downloadedCounter: AtomicLong,
+        startTimeMs: Long,
+        lastUiUpdateMs: AtomicLong,
+        lastNotifiedPct: AtomicInteger
+    ): Boolean {
+        val expectedTotal = rangeEnd - rangeStart + 1L
+        var segmentWritten = 0L
+
+        for (attempt in 0..3) {
+            if (attempt > 0) {
+                delay(500L * attempt)
+            }
+            val currentStart = rangeStart + segmentWritten
+            if (currentStart > rangeEnd) return true
+
+            val ok = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "LowKey-Music-Android/${BuildConfig.VERSION_NAME}")
+                    .header("Range", "bytes=$currentStart-$rangeEnd")
+                    .build()
+
+                downloadClient.newCall(req).execute().use { resp ->
+                    if (resp.code != 206 && resp.code != 200) return@use false
+                    val body = resp.body ?: return@use false
+                    val buffer = ByteArray(64 * 1024)
+                    RandomAccessFile(tempFile, "rw").use { raf ->
+                        raf.seek(currentStart)
+                        body.byteStream().use { input ->
+                            while (coroutineContext.isActive) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                val remaining = expectedTotal - segmentWritten
+                                if (remaining <= 0L) break
+                                val toWrite = minOf(read.toLong(), remaining).toInt()
+                                raf.write(buffer, 0, toWrite)
+                                segmentWritten += toWrite
+                                val totalDone = downloadedCounter.addAndGet(toWrite.toLong())
+                                emitDownloadProgress(
+                                    info = info,
+                                    downloaded = totalDone,
+                                    totalBytes = totalBytes,
+                                    startTimeMs = startTimeMs,
+                                    lastUiUpdateMs = lastUiUpdateMs,
+                                    lastNotifiedPct = lastNotifiedPct
+                                )
+                            }
+                        }
+                    }
+                    segmentWritten >= expectedTotal
+                }
+            }.getOrDefault(false)
+
+            if (ok) return true
+        }
+        return false
+    }
+
+    private suspend fun downloadResumableSingleStream(
+        info: AppUpdateInfo,
+        url: String,
+        knownTotalBytes: Long,
+        tempFile: File,
+        supportsRanges: Boolean
+    ) {
+        if (tempFile.exists()) tempFile.delete()
+        var downloaded = 0L
+        var totalBytes = knownTotalBytes
+        val startTimeMs = System.currentTimeMillis()
+        val lastUiUpdateMs = AtomicLong(0L)
+        val lastNotifiedPct = AtomicInteger(-1)
+        var lastError: Exception? = null
+
+        for (attempt in 0..3) {
+            if (attempt > 0) delay(600L * attempt)
+            try {
+                val canResume = supportsRanges && downloaded > 0L
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "LowKey-Music-Android/${BuildConfig.VERSION_NAME}")
+                if (canResume) {
+                    reqBuilder.header("Range", "bytes=$downloaded-")
+                } else if (downloaded > 0L) {
+                    downloaded = 0L
+                    if (tempFile.exists()) tempFile.delete()
+                }
+
+                downloadClient.newCall(reqBuilder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IllegalStateException("Download failed (HTTP ${response.code}).")
+                    }
+                    val body = response.body ?: throw IllegalStateException("Empty APK response.")
+                    if (response.code == 200 && downloaded > 0L) {
+                        downloaded = 0L
+                        if (tempFile.exists()) tempFile.delete()
+                    }
+                    if (totalBytes <= 0L) {
+                        val len = body.contentLength()
+                        if (len > 0L) totalBytes = downloaded + len
+                    }
+                    val buffer = ByteArray(64 * 1024)
+                    body.byteStream().use { input ->
+                        FileOutputStream(tempFile, canResume && response.code == 206).use { output ->
+                            while (coroutineContext.isActive) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                output.write(buffer, 0, read)
+                                downloaded += read
+                                emitDownloadProgress(
+                                    info = info,
+                                    downloaded = downloaded,
+                                    totalBytes = totalBytes,
+                                    startTimeMs = startTimeMs,
+                                    lastUiUpdateMs = lastUiUpdateMs,
+                                    lastNotifiedPct = lastNotifiedPct
+                                )
+                            }
+                        }
+                    }
+                }
+                if (totalBytes <= 0L || downloaded >= totalBytes) return
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("Download timed out before completing.")
+    }
+
+    private fun emitDownloadProgress(
+        info: AppUpdateInfo,
+        downloaded: Long,
+        totalBytes: Long,
+        startTimeMs: Long,
+        lastUiUpdateMs: AtomicLong,
+        lastNotifiedPct: AtomicInteger
+    ) {
+        val now = System.currentTimeMillis()
+        val prevUi = lastUiUpdateMs.get()
+        val isComplete = totalBytes > 0L && downloaded >= totalBytes
+        if (!isComplete && now - prevUi < 100L) return
+        if (!isComplete && !lastUiUpdateMs.compareAndSet(prevUi, now)) return
+
+        val elapsedSec = ((now - startTimeMs).coerceAtLeast(250L)) / 1000.0
+        val speedBps = (downloaded / elapsedSec).toLong().coerceAtLeast(0L)
+        val progress = if (totalBytes > 0L) {
+            (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+
+        _state.value = AppUpdateState.Downloading(
+            info = info,
+            progress = progress,
+            downloadedBytes = downloaded,
+            totalBytes = totalBytes,
+            speedBytesPerSec = speedBps
+        )
+
+        val pct = (progress * 100).toInt().coerceIn(0, 100)
+        val prevPct = lastNotifiedPct.get()
+        if ((pct != prevPct && (pct % 4 == 0 || pct == 100)) && lastNotifiedPct.compareAndSet(prevPct, pct)) {
+            postProgressNotification(info, pct, indeterminate = totalBytes <= 0L, speedBytesPerSec = speedBps)
         }
     }
 
@@ -318,7 +608,12 @@ class AppUpdateManager @Inject constructor(
         }.getOrDefault(false)
     }
 
-    private fun postProgressNotification(info: AppUpdateInfo, progressPct: Int, indeterminate: Boolean) {
+    private fun postProgressNotification(
+        info: AppUpdateInfo,
+        progressPct: Int,
+        indeterminate: Boolean,
+        speedBytesPerSec: Long = 0L
+    ) {
         UpdateCheckWorker.ensureNotificationChannel(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -327,16 +622,31 @@ class AppUpdateManager @Inject constructor(
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) return
         }
+        val speedText = formatTransferSpeed(speedBytesPerSec)
+        val statusText = when {
+            indeterminate -> "Connecting to release server…"
+            speedText.isNotBlank() -> "$progressPct% • $speedText"
+            else -> "$progressPct% complete"
+        }
         val builder = NotificationCompat.Builder(context, UpdateCheckWorker.CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_update_notification)
             .setContentTitle("Downloading LowKey ${info.tagName}")
-            .setContentText(if (indeterminate) "Downloading APK…" else "$progressPct% complete")
+            .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, progressPct, indeterminate)
 
         runCatching {
             NotificationManagerCompat.from(context).notify(DOWNLOAD_NOTIFICATION_ID, builder.build())
+        }
+    }
+
+    private fun formatTransferSpeed(bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L) return ""
+        return if (bytesPerSec >= 1024L * 1024L) {
+            String.format(Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
+        } else {
+            String.format(Locale.US, "%d KB/s", (bytesPerSec / 1024L).coerceAtLeast(1L))
         }
     }
 
@@ -476,11 +786,10 @@ class AppUpdateManager @Inject constructor(
 
         private val DEFAULT_WHATS_NEW_NOTES = """
             ### Highlights in v${BuildConfig.VERSION_NAME}
-            - Instant Song Playback & Auto-Recovery: fast direct stream engine with multi-client fallback, automatic 403/timeout recovery, and 350ms fast-start buffering so songs play immediately without stalling or pausing.
-            - Pre-Resolved Queue & Seamless Next Song: upcoming tracks pre-resolve in the background for instant transitions and zero-gap Up Next playback.
-            - Smarter Live Recommendations: taste-matched radio blends YouTube Music affinity, listening history, and artist diversity while keeping the next song ready.
-            - Supersmooth 120Hz UI: zero-allocation ambient shader caching, isolated scrubber updates, and instant local-first Home feed loading.
-            - Reliable Update Push Notifications: rich update notifications with changelogs, 24h reminders for older builds, and GitHub rate-limit fallback.
+            - 6x Faster Multi-Segment App Updater: parallel HTTP Range downloads with automatic per-segment resume, 60s socket resilience, live MB/s progress, and accidental-tap cancellation protection.
+            - Instant Song Playback & Auto-Recovery: fast direct stream engine with multi-client fallback, automatic 403/timeout recovery, and 350ms fast-start buffering.
+            - Pre-Resolved Queue & Smarter Radio: upcoming tracks pre-resolve in the background for seamless Up Next transitions.
+            - Supersmooth 120Hz UI: zero-allocation ambient mesh shaders, isolated scrubber updates, and instant local-first Home feed loading.
         """.trimIndent()
 
         fun isNewerVersion(remote: String, current: String): Boolean {

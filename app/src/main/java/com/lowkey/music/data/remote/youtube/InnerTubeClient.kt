@@ -10,7 +10,13 @@ import com.lowkey.music.domain.model.SearchResults
 import com.lowkey.music.domain.model.Track
 import com.lowkey.music.domain.model.YtMusicAccount
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -28,6 +34,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -38,6 +46,57 @@ class InnerTubeClient @Inject constructor(
 ) {
     @Volatile
     private var cachedVisitorData: String? = null
+
+    private data class ClientHealth(
+        val consecutiveFailures: Int = 0,
+        val cooldownUntilMs: Long = 0L,
+        val lastLatencyMs: Long = 500L
+    )
+
+    private val clientHealthMap = ConcurrentHashMap<String, ClientHealth>()
+
+    // Tight-timeout client sharing the main connection pool so a stalled /player endpoint never blocks playback for 25s
+    private val playerOkHttpClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(7, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    fun reportClientSuccess(clientName: String?, latencyMs: Long = 0L) {
+        if (clientName.isNullOrBlank() || PLAYER_CLIENTS.none { it.name == clientName }) return
+        clientHealthMap[clientName] = ClientHealth(
+            consecutiveFailures = 0,
+            cooldownUntilMs = 0L,
+            lastLatencyMs = if (latencyMs > 0L) latencyMs else 350L
+        )
+    }
+
+    fun reportClientFailure(clientName: String?, isHardError: Boolean = false) {
+        if (clientName.isNullOrBlank() || PLAYER_CLIENTS.none { it.name == clientName }) return
+        val now = System.currentTimeMillis()
+        clientHealthMap.compute(clientName) { _, prev ->
+            val current = prev ?: ClientHealth()
+            val failures = current.consecutiveFailures + 1
+            val shouldCooldown = isHardError || failures >= 2
+            val cooldownMs = when {
+                isHardError -> 3 * 60_000L
+                failures >= 4 -> 5 * 60_000L
+                shouldCooldown -> 90_000L
+                else -> current.cooldownUntilMs
+            }
+            current.copy(
+                consecutiveFailures = failures,
+                cooldownUntilMs = if (shouldCooldown) now + cooldownMs else current.cooldownUntilMs
+            )
+        }
+    }
+
+    fun resetClientHealth() {
+        clientHealthMap.clear()
+    }
 
     data class InnerTubeAudioFormat(
         val url: String,
@@ -69,23 +128,120 @@ class InnerTubeClient @Inject constructor(
     )
 
     /**
-     * Fast direct InnerTube /player audio stream extraction (typically 120-350ms, no HTML/JS scraping).
-     * Tries multiple mobile/VR clients in priority order, skipping any client in [excludedClients].
+     * Ultra-fast hedged InnerTube /player audio stream extraction:
+     * - Prioritizes empirically fastest & highest-compatibility clients (IOS -> ANDROID -> ANDROID_VR 1.62 -> ANDROID_MUSIC -> VISIONOS)
+     * - Automatically demotes clients experiencing timeouts/403s via cooldown
+     * - Launches primary client immediately; if it fails fast or takes >500ms, hedges the next client in parallel
      */
     suspend fun fetchDirectAudioFormats(
         videoId: String,
         cookie: String?,
         excludedClients: Set<String> = emptySet()
     ): InnerTubeStreamBundle? = withContext(Dispatchers.IO) {
-        for (spec in PLAYER_CLIENTS) {
-            if (spec.name in excludedClients) continue
-            if (spec.sendCookie && cookie.isNullOrBlank()) continue
-            val bundle = runCatching { requestPlayerFormats(videoId, spec, cookie) }.getOrNull()
-            if (bundle != null && bundle.formats.isNotEmpty()) {
-                return@withContext bundle
+        val now = System.currentTimeMillis()
+        val eligible = PLAYER_CLIENTS.filter { spec ->
+            spec.name !in excludedClients && (!spec.sendCookie || !cookie.isNullOrBlank())
+        }
+        if (eligible.isEmpty()) return@withContext null
+
+        val healthy = eligible.filter { spec ->
+            (clientHealthMap[spec.name]?.cooldownUntilMs ?: 0L) <= now
+        }.sortedWith(
+            compareBy<PlayerClientSpec> {
+                val basePriority = PLAYER_CLIENTS.indexOf(it)
+                val lastLatency = clientHealthMap[it.name]?.lastLatencyMs ?: 350L
+                if (lastLatency > 1_200L) basePriority + 10 else basePriority
+            }
+        )
+        val cooling = eligible.filterNot { it in healthy }
+        val ordered = healthy + cooling
+
+        // Fast hedged attempt across top candidates
+        val firstWave = ordered.take(2)
+        val secondWave = ordered.drop(2)
+
+        raceHedgedSpecs(videoId, cookie, firstWave, hedgeDelayMs = 500L)?.let {
+            return@withContext it
+        }
+
+        if (secondWave.isNotEmpty()) {
+            raceHedgedSpecs(videoId, cookie, secondWave, hedgeDelayMs = 400L)?.let {
+                return@withContext it
             }
         }
         null
+    }
+
+    private data class CandidateOutcome(val bundle: InnerTubeStreamBundle?)
+
+    private suspend fun raceHedgedSpecs(
+        videoId: String,
+        cookie: String?,
+        specs: List<PlayerClientSpec>,
+        hedgeDelayMs: Long
+    ): InnerTubeStreamBundle? = coroutineScope {
+        if (specs.isEmpty()) return@coroutineScope null
+        if (specs.size == 1) {
+            return@coroutineScope executeTimedPlayerRequest(videoId, specs.first(), cookie)
+        }
+
+        val results = Channel<CandidateOutcome>(capacity = specs.size)
+        val jobs = mutableListOf<kotlinx.coroutines.Job>()
+
+        fun launchSpec(spec: PlayerClientSpec) {
+            jobs += launch(Dispatchers.IO) {
+                val bundle = runCatching { executeTimedPlayerRequest(videoId, spec, cookie) }.getOrNull()
+                results.trySend(CandidateOutcome(bundle))
+            }
+        }
+
+        launchSpec(specs[0])
+        var launchedCount = 1
+        var completedCount = 0
+
+        try {
+            while (completedCount < specs.size) {
+                val received = if (launchedCount < specs.size) {
+                    val got = withTimeoutOrNull(hedgeDelayMs) { results.receive() }
+                    if (got == null) {
+                        // Timed out waiting for current candidate — hedge the next one in parallel
+                        launchSpec(specs[launchedCount])
+                        launchedCount++
+                        continue
+                    }
+                    got
+                } else {
+                    results.receive()
+                }
+                completedCount++
+                val outcome = received.bundle
+                if (outcome != null && outcome.formats.isNotEmpty()) {
+                    return@coroutineScope outcome
+                }
+                if (launchedCount < specs.size) {
+                    launchSpec(specs[launchedCount])
+                    launchedCount++
+                }
+            }
+            null
+        } finally {
+            jobs.forEach { it.cancel() }
+            results.close()
+        }
+    }
+
+    private fun executeTimedPlayerRequest(
+        videoId: String,
+        spec: PlayerClientSpec,
+        cookie: String?
+    ): InnerTubeStreamBundle? {
+        val startMs = System.currentTimeMillis()
+        val result = requestPlayerFormats(videoId, spec, cookie)
+        val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+        if (result != null && result.formats.isNotEmpty()) {
+            reportClientSuccess(spec.name, elapsedMs)
+        }
+        return result
     }
 
     private fun requestPlayerFormats(
@@ -132,11 +288,26 @@ class InnerTubeClient @Inject constructor(
             }
         }
 
-        val root = okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            val raw = resp.body?.string() ?: return null
-            json.parseToJsonElement(raw).jsonObject
+        val root = try {
+            playerOkHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    if (resp.code == 403 || resp.code == 429 || resp.code >= 500) {
+                        reportClientFailure(spec.name, isHardError = resp.code == 429)
+                    }
+                    return null
+                }
+                val raw = resp.body?.string() ?: return null
+                json.parseToJsonElement(raw).jsonObject
+            }
+        } catch (t: Throwable) {
+            reportClientFailure(spec.name, isHardError = false)
+            return null
         }
+
+        root["responseContext"]?.jsonObject
+            ?.get("visitorData")?.jsonPrimitive?.contentOrNull
+            ?.takeIf { it.isNotBlank() }
+            ?.let { cachedVisitorData = it }
 
         val playStatus = root["playabilityStatus"]?.jsonObject
             ?.get("status")?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -1222,19 +1393,6 @@ class InnerTubeClient @Inject constructor(
 
         private val PLAYER_CLIENTS = listOf(
             PlayerClientSpec(
-                name = "ANDROID_VR",
-                version = "1.60.19",
-                clientIdHeader = "28",
-                userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                deviceMake = "Oculus",
-                deviceModel = "Quest 3",
-                osName = "Android",
-                osVersion = "12L",
-                androidSdkVersion = 32,
-                host = "https://music.youtube.com",
-                sendCookie = false
-            ),
-            PlayerClientSpec(
                 name = "IOS",
                 version = "20.10.4",
                 clientIdHeader = "5",
@@ -1244,6 +1402,30 @@ class InnerTubeClient @Inject constructor(
                 osName = "iPhone",
                 osVersion = "18.3.2.22D82",
                 androidSdkVersion = null,
+                host = "https://www.youtube.com",
+                sendCookie = false
+            ),
+            PlayerClientSpec(
+                name = "ANDROID",
+                version = "20.10.38",
+                clientIdHeader = "3",
+                userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+                osName = "Android",
+                osVersion = "14",
+                androidSdkVersion = 34,
+                host = "https://www.youtube.com",
+                sendCookie = false
+            ),
+            PlayerClientSpec(
+                name = "ANDROID_VR",
+                version = "1.62.27",
+                clientIdHeader = "28",
+                userAgent = "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                deviceMake = "Oculus",
+                deviceModel = "Quest 3",
+                osName = "Android",
+                osVersion = "12L",
+                androidSdkVersion = 32,
                 host = "https://www.youtube.com",
                 sendCookie = false
             ),
@@ -1259,13 +1441,15 @@ class InnerTubeClient @Inject constructor(
                 sendCookie = true
             ),
             PlayerClientSpec(
-                name = "ANDROID",
-                version = "20.10.38",
-                clientIdHeader = "3",
-                userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-                osName = "Android",
-                osVersion = "14",
-                androidSdkVersion = 34,
+                name = "VISIONOS",
+                version = "0.1",
+                clientIdHeader = "101",
+                userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+                deviceMake = "Apple",
+                deviceModel = "RealityDevice14,1",
+                osName = "visionOS",
+                osVersion = "2.0",
+                androidSdkVersion = null,
                 host = "https://www.youtube.com",
                 sendCookie = false
             )

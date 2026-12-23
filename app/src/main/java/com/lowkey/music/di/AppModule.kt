@@ -1,7 +1,11 @@
 package com.lowkey.music.di
 
 import android.content.Context
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.room.Room
+import java.io.File
 import com.lowkey.music.data.local.db.LowKeyDao
 import com.lowkey.music.data.local.db.LowKeyDatabase
 import com.lowkey.music.data.remote.lyrics.LrcLibApi
@@ -82,6 +86,17 @@ object AppModule {
     @Provides
     @Singleton
     fun provideLowKeyDao(db: LowKeyDatabase): LowKeyDao = db.lowKeyDao()
+
+    @Provides
+    @Singleton
+    fun provideAudioCache(@ApplicationContext context: Context): SimpleCache {
+        val cacheDir = File(context.cacheDir, "lowkey_audio_cache")
+        return SimpleCache(
+            cacheDir,
+            LeastRecentlyUsedCacheEvictor(512L * 1024L * 1024L),
+            StandaloneDatabaseProvider(context)
+        )
+    }
 }
 
 @Module

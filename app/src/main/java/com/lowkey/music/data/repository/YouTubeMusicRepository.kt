@@ -99,6 +99,9 @@ class YouTubeMusicRepository @Inject constructor(
     @Volatile
     private var cachedHomeSections: List<EditorialSection>? = null
 
+    @Volatile
+    private var lastNetworkHandle: Long? = null
+
     init {
         repoScope.launch {
             preferencesRepository.audioSettings.collect { settings ->
@@ -110,6 +113,31 @@ class YouTubeMusicRepository @Inject constructor(
             preferencesRepository.ytMusicAccount.collect { account ->
                 latestCookieHeader = account.cookieHeader
             }
+        }
+        registerNetworkSwitchObserver()
+    }
+
+    /**
+     * googlevideo.com stream URLs are IP-bound; switching between Wi-Fi and cellular causes
+     * immediate HTTP 403s on cached URLs unless invalidated on network handoff.
+     */
+    private fun registerNetworkSwitchObserver() {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        lastNetworkHandle = runCatching { cm.activeNetwork?.networkHandle }.getOrNull()
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        runCatching {
+            cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val newHandle = network.networkHandle
+                    val prev = lastNetworkHandle
+                    lastNetworkHandle = newHandle
+                    if (prev != null && prev != newHandle) {
+                        invalidateAllCachedStreams()
+                    }
+                }
+            })
         }
     }
 
@@ -127,7 +155,7 @@ class YouTubeMusicRepository @Inject constructor(
         }
     }
 
-    override fun invalidateStream(trackId: String, failedClient: String?) {
+    override fun invalidateStream(trackId: String, failedClient: String?, isHardError: Boolean) {
         AudioQualityTier.entries.forEach { tier ->
             streamCache.remove("${trackId}_${tier.name}")
         }
@@ -136,7 +164,23 @@ class YouTubeMusicRepository @Inject constructor(
             failedClientsByTrack
                 .computeIfAbsent(trackId) { ConcurrentHashMap.newKeySet() }
                 .add(failedClient)
+            innerTubeClient.reportClientFailure(failedClient, isHardError = isHardError)
         }
+    }
+
+    override fun clearFailedClients(trackId: String) {
+        failedClientsByTrack.remove(trackId)
+    }
+
+    override fun reportClientSuccess(trackId: String, clientName: String?) {
+        failedClientsByTrack.remove(trackId)
+        innerTubeClient.reportClientSuccess(clientName)
+    }
+
+    override fun invalidateAllCachedStreams() {
+        streamCache.clear()
+        failedClientsByTrack.clear()
+        innerTubeClient.resetClientHealth()
     }
 
     override suspend fun prewarmStream(trackId: String) {
@@ -146,9 +190,13 @@ class YouTubeMusicRepository @Inject constructor(
         val cacheKey = "${trackId}_${tier.name}"
         val now = System.currentTimeMillis()
         if (streamCache[cacheKey]?.let { it.expiresAtMs > now } == true) return
-        runCatching {
-            withTimeoutOrNull(6_000L) {
-                resolveStream(trackId)
+        if (inFlightStreams.containsKey(cacheKey)) return
+        // Launch on repoScope so short caller cancellations never abort an in-flight stream resolution
+        repoScope.launch {
+            runCatching {
+                withTimeoutOrNull(10_000L) {
+                    resolveStream(trackId)
+                }
             }
         }
     }
@@ -190,17 +238,21 @@ class YouTubeMusicRepository @Inject constructor(
         val excluded = failedClientsByTrack[trackId]?.toSet().orEmpty()
         val cookie = latestCookieHeader ?: preferencesRepository.ytMusicAccount.first().cookieHeader
 
-        // 1. Fast path: Direct InnerTube /player API (ANDROID_VR -> IOS -> ANDROID_MUSIC -> ANDROID)
+        // 1. Ultra-fast hedged InnerTube /player API (IOS -> ANDROID -> ANDROID_VR 1.62 -> ANDROID_MUSIC -> VISIONOS)
         val innerTubeStream = resolveViaInnerTube(trackId, tier, cookie, excluded)
         if (innerTubeStream != null) return innerTubeStream
 
-        // 2. Fallback: NewPipeExtractor (try www.youtube.com first, then music.youtube.com)
+        // 2. Fallback: NewPipeExtractor (with tight timeout so a slow JS scrape never blocks playback)
         if ("NEWPIPE_YT" !in excluded) {
-            val npYt = resolveViaNewPipe("https://www.youtube.com/watch?v=$trackId", tier, "NEWPIPE_YT")
+            val npYt = withTimeoutOrNull(10_000L) {
+                resolveViaNewPipe("https://www.youtube.com/watch?v=$trackId", tier, "NEWPIPE_YT")
+            }
             if (npYt != null) return npYt
         }
         if ("NEWPIPE_YTM" !in excluded) {
-            val npYtm = resolveViaNewPipe("https://music.youtube.com/watch?v=$trackId", tier, "NEWPIPE_YTM")
+            val npYtm = withTimeoutOrNull(9_000L) {
+                resolveViaNewPipe("https://music.youtube.com/watch?v=$trackId", tier, "NEWPIPE_YTM")
+            }
             if (npYtm != null) return npYtm
         }
 
@@ -211,18 +263,27 @@ class YouTubeMusicRepository @Inject constructor(
             if (hint != null && hint.first.isNotBlank()) {
                 val query = "${hint.first} ${hint.second}".trim()
                 val candidates = runCatching {
-                    innerTubeClient.search(query, SearchFilter.SONGS, cookie).tracks
-                }.getOrDefault(emptyList())
+                    withTimeoutOrNull(6_000L) {
+                        innerTubeClient.search(query, SearchFilter.SONGS, cookie).tracks
+                    }
+                }.getOrNull().orEmpty()
                     .filter { it.id.isNotBlank() && it.id != trackId }
                     .take(3)
                 for (alt in candidates) {
                     val altStream = resolveViaInnerTube(alt.id, tier, cookie, emptySet())
-                        ?: resolveViaNewPipe("https://www.youtube.com/watch?v=${alt.id}", tier, "RESCUE_SEARCH")
+                        ?: withTimeoutOrNull(8_000L) {
+                            resolveViaNewPipe("https://www.youtube.com/watch?v=${alt.id}", tier, "RESCUE_SEARCH")
+                        }
                     if (altStream != null) {
                         return altStream.copy(sourceClient = "RESCUE_SEARCH")
                     }
                 }
             }
+        }
+
+        // 4. Final reset: if every client was excluded by transient errors, allow a fresh InnerTube pass on next retry
+        if (excluded.isNotEmpty()) {
+            failedClientsByTrack.remove(trackId)
         }
 
         return null
@@ -510,19 +571,25 @@ class YouTubeMusicRepository @Inject constructor(
 
     override suspend fun getTasteMatchedRadio(
         seedTrack: Track,
-        excludeIds: Set<String>
+        excludeIds: Set<String>,
+        bypassCache: Boolean
     ): List<Track> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        val cached = radioCache[seedTrack.id]?.takeIf { it.expiresAtMs > now }
-        if (cached != null) {
-            return@withContext filterExcludedRadio(cached.tracks, seedTrack.id, excludeIds)
+        if (!bypassCache) {
+            val cached = radioCache[seedTrack.id]?.takeIf { it.expiresAtMs > now }
+            if (cached != null) {
+                return@withContext filterExcludedRadio(cached.tracks, seedTrack.id, excludeIds)
+            }
         }
 
         val deferred = CompletableDeferred<List<Track>>()
-        val existing = inFlightRadio.putIfAbsent(seedTrack.id, deferred)
+        val existing = if (bypassCache) null else inFlightRadio.putIfAbsent(seedTrack.id, deferred)
         if (existing != null) {
             val shared = existing.await()
             return@withContext filterExcludedRadio(shared, seedTrack.id, excludeIds)
+        }
+        if (bypassCache) {
+            inFlightRadio[seedTrack.id] = deferred
         }
 
         try {

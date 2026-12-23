@@ -72,27 +72,25 @@ class PlayerController @Inject constructor(
     private val _seekRevision = MutableStateFlow(0L)
     val seekRevision: StateFlow<Long> = _seekRevision.asStateFlow()
 
-    @Volatile
-    var isJamGuestMode: Boolean = false
+    var isJamGuestMode: Boolean
+        get() = audioFormatMonitor.isJamGuestMode
+        set(value) {
+            audioFormatMonitor.isJamGuestMode = value
+        }
 
     private var controller: MediaController? = null
     private var isConnectingController: Boolean = false
+    private var controllerConnectRetries: Int = 0
     private var pendingControllerAction: ((MediaController) -> Unit)? = null
-    private var advanceWhenRadioArrives: Boolean = false
 
     private var positionTickerJob: Job? = null
     private var sleepTimerJob: Job? = null
-    private var radioFetchJob: Job? = null
     private var prewarmJob: Job? = null
-    private var activeRadioSeedId: String? = null
     private var lastPaletteArtworkUrl: String? = null
 
     private var activeTrackForStats: Track? = null
     private var accumulatedListenMs: Long = 0L
     private var lastTickTimestampMs: Long = 0L
-
-    private val sessionPlayedIds = linkedSetOf<String>()
-    private val sessionPlayedKeys = linkedSetOf<String>()
 
     init {
         connectController()
@@ -104,6 +102,11 @@ class PlayerController @Inject constructor(
         scope.launch {
             audioFormatMonitor.playbackError.collectLatest { err ->
                 _state.update { it.copy(playbackError = err) }
+            }
+        }
+        scope.launch {
+            audioFormatMonitor.isFetchingRadio.collectLatest { fetching ->
+                _state.update { it.copy(isFetchingRadio = fetching) }
             }
         }
         scope.launch {
@@ -127,12 +130,14 @@ class PlayerController @Inject constructor(
                         override fun onDisconnected(disconnected: MediaController) {
                             if (controller === disconnected) {
                                 controller = null
+                                connectController()
                             }
                         }
                     })
                     .buildAsync()
                     .await()
                 controller = mc
+                controllerConnectRetries = 0
                 mc.addListener(controllerListener)
                 val pending = pendingControllerAction
                 pendingControllerAction = null
@@ -143,7 +148,13 @@ class PlayerController @Inject constructor(
                 }
                 startPositionTicker()
             } catch (_: Throwable) {
-                // Will retry on next user action
+                if (controllerConnectRetries < 2) {
+                    controllerConnectRetries++
+                    delay(400L * controllerConnectRetries)
+                    isConnectingController = false
+                    connectController()
+                    return@launch
+                }
             } finally {
                 isConnectingController = false
             }
@@ -188,16 +199,6 @@ class PlayerController @Inject constructor(
         if (activeTrackForStats?.id != currentTrack?.id || !player.isPlaying) {
             flushListenStats()
         }
-        if (currentTrack != null) {
-            sessionPlayedIds += currentTrack.id
-            sessionPlayedKeys += normalizeTrackKey(currentTrack)
-            if (sessionPlayedIds.size > 200) {
-                sessionPlayedIds.remove(sessionPlayedIds.first())
-            }
-            if (sessionPlayedKeys.size > 200) {
-                sessionPlayedKeys.remove(sessionPlayedKeys.first())
-            }
-        }
         if (player.isPlaying && currentTrack != null) {
             activeTrackForStats = currentTrack
             if (lastTickTimestampMs == 0L) lastTickTimestampMs = System.currentTimeMillis()
@@ -205,7 +206,10 @@ class PlayerController @Inject constructor(
             lastTickTimestampMs = 0L
         }
 
-        _positionMs.value = player.currentPosition.coerceAtLeast(0L)
+        val curPos = player.currentPosition.coerceAtLeast(0L)
+        if (_positionMs.value != curPos) {
+            _positionMs.value = curPos
+        }
         val isBufferingNow = player.playbackState == Player.STATE_BUFFERING && player.playWhenReady
         _state.update { prev ->
             prev.copy(
@@ -224,25 +228,17 @@ class PlayerController @Inject constructor(
             prewarmQueueAhead(items, currentIdx)
         }
 
-        // Seamless Infinite Radio continuation when approaching end of queue (disabled for Jam guests & pure local device tracks)
-        val isPureLocalTrack = currentTrack?.id?.startsWith("local_ms_") == true
-        if (!isJamGuestMode &&
-            !isPureLocalTrack &&
-            _state.value.infiniteRadioEnabled &&
-            currentTrack != null &&
-            currentIdx >= 0 &&
-            items.size - currentIdx <= 3 &&
-            !_state.value.isFetchingRadio
-        ) {
-            appendTasteMatchedRadio(currentTrack, items.map { it.id }.toSet())
-        }
-
         val artUrl = currentTrack?.artworkUrl
         if (artUrl != lastPaletteArtworkUrl) {
             lastPaletteArtworkUrl = artUrl
+            val nextArtUrl = items.getOrNull(currentIdx + 1)?.artworkUrl
             scope.launch {
                 val palette = ArtworkPaletteExtractor.extract(context, artUrl)
                 _state.update { it.copy(dynamicPalette = palette) }
+                // Pre-extract next track's palette so transitions morph ambient glow instantaneously
+                if (!nextArtUrl.isNullOrBlank() && nextArtUrl != artUrl) {
+                    ArtworkPaletteExtractor.extract(context, nextArtUrl)
+                }
             }
         }
     }
@@ -263,7 +259,10 @@ class PlayerController @Inject constructor(
                     }
                     lastTickTimestampMs = now
 
-                    _positionMs.value = mc.currentPosition.coerceAtLeast(0L)
+                    val pos = mc.currentPosition.coerceAtLeast(0L)
+                    if (_positionMs.value != pos) {
+                        _positionMs.value = pos
+                    }
                     val newDuration = mc.duration
                     if (newDuration > 0L && newDuration != _state.value.durationMs) {
                         _state.update { it.copy(durationMs = newDuration) }
@@ -304,10 +303,9 @@ class PlayerController @Inject constructor(
      * Used for Search results, Quick Picks, and Genre single-track taps.
      */
     fun playSingleTrackWithRadio(track: Track) {
-        cancelPendingRadioFetch()
         playQueue(listOf(track), 0)
-        if (!isJamGuestMode) {
-            appendTasteMatchedRadio(track, setOf(track.id), forceRadio = true)
+        if (!isJamGuestMode && !track.id.startsWith("local_ms_")) {
+            audioFormatMonitor.requestRadioFill(track, force = true, advanceWhenReady = false)
         }
     }
 
@@ -317,8 +315,8 @@ class PlayerController @Inject constructor(
         playQueue(queue, startIndex)
 
         // If playing a single track (or short context), automatically build a taste-matched YouTube Music radio queue
-        if (!isJamGuestMode && queue.size <= 2 && _state.value.infiniteRadioEnabled) {
-            appendTasteMatchedRadio(track, queue.map { it.id }.toSet())
+        if (!isJamGuestMode && queue.size <= 3 && _state.value.infiniteRadioEnabled && !track.id.startsWith("local_ms_")) {
+            audioFormatMonitor.requestRadioFill(track, force = true, advanceWhenReady = false)
         }
     }
 
@@ -326,9 +324,8 @@ class PlayerController @Inject constructor(
         scope.launch {
             preferencesRepository.setInfiniteRadio(true)
         }
-        cancelPendingRadioFetch()
         playQueue(listOf(seedTrack), 0)
-        appendTasteMatchedRadio(seedTrack, setOf(seedTrack.id), forceRadio = true)
+        audioFormatMonitor.requestRadioFill(seedTrack, force = true, advanceWhenReady = false)
     }
 
     fun toggleInfiniteRadio() {
@@ -338,15 +335,15 @@ class PlayerController @Inject constructor(
         }
         if (next) {
             val current = _state.value.currentTrack
-            if (current != null && _state.value.queue.size - _state.value.currentIndex <= 2) {
-                appendTasteMatchedRadio(current, _state.value.queue.map { it.id }.toSet())
+            if (current != null && !current.id.startsWith("local_ms_") && _state.value.queue.size - _state.value.currentIndex <= 4) {
+                audioFormatMonitor.requestRadioFill(current, force = true, advanceWhenReady = false)
             }
         }
     }
 
     private fun prewarmQueueAhead(queue: List<Track>, currentIndex: Int) {
         val upcoming = buildList {
-            for (offset in 1..2) {
+            for (offset in 1..3) {
                 val track = queue.getOrNull(currentIndex + offset) ?: continue
                 if (!track.id.startsWith("local_ms_") && track.localFilePath.isNullOrBlank() && track.contentUri.isNullOrBlank()) {
                     audioFormatMonitor.registerTrackHint(track.id, track.title, track.artist)
@@ -363,85 +360,20 @@ class PlayerController @Inject constructor(
         }
     }
 
-    private fun cancelPendingRadioFetch() {
-        radioFetchJob?.cancel()
-        radioFetchJob = null
-        activeRadioSeedId = null
-        advanceWhenRadioArrives = false
-        _state.update { it.copy(isFetchingRadio = false) }
-    }
-
-    private fun appendTasteMatchedRadio(
-        seedTrack: Track,
-        existingIds: Set<String>,
-        forceRadio: Boolean = false
-    ) {
-        if (radioFetchJob?.isActive == true) {
-            if (!forceRadio && activeRadioSeedId == seedTrack.id) return
-            radioFetchJob?.cancel()
-        }
-        activeRadioSeedId = seedTrack.id
-        radioFetchJob = scope.launch {
-            _state.update { it.copy(isFetchingRadio = true) }
-            try {
-                val excludeIds = existingIds + seedTrack.id + sessionPlayedIds
-                val nextTracks = runCatching {
-                    radioProvider.getTasteMatchedRadio(seedTrack, excludeIds)
-                }.getOrDefault(emptyList())
-
-                val mc = controller
-                if (mc != null && nextTracks.isNotEmpty()) {
-                    val activeId = mc.currentMediaItem?.mediaId
-                    if (activeId == null || activeId == seedTrack.id ||
-                        (0 until mc.mediaItemCount).any { mc.getMediaItemAt(it).mediaId == seedTrack.id }
-                    ) {
-                        val currentItems = (0 until mc.mediaItemCount).map { mc.getMediaItemAt(it).toDomainTrack() }
-                        val currentIds = currentItems.map { it.id }.toSet()
-                        val currentKeys = currentItems.map { normalizeTrackKey(it) }.toSet()
-
-                        val seenKeys = (sessionPlayedKeys + currentKeys).toMutableSet()
-                        val seenIds = (currentIds + seedTrack.id).toMutableSet()
-                        val fresh = nextTracks.filter { track ->
-                            val key = normalizeTrackKey(track)
-                            seenIds.add(track.id) && seenKeys.add(key)
-                        }
-
-                        if (fresh.isNotEmpty()) {
-                            launch(Dispatchers.IO) {
-                                lowKeyDao.upsertTracksPreservingLocalState(fresh.map { TrackEntity.fromDomain(it) })
-                                fresh.take(2).forEach { nextTrack ->
-                                    audioFormatMonitor.registerTrackHint(nextTrack.id, nextTrack.title, nextTrack.artist)
-                                    runCatching { streamResolver.prewarmStream(nextTrack.id) }
-                                }
-                            }
-                            val previousCount = mc.mediaItemCount
-                            val wasEnded = mc.playbackState == Player.STATE_ENDED
-                            val shouldAutoAdvance = advanceWhenRadioArrives || (wasEnded && mc.playWhenReady)
-                            advanceWhenRadioArrives = false
-
-                            mc.addMediaItems(fresh.map { it.toMediaItem() })
-
-                            if (shouldAutoAdvance && previousCount in 0 until mc.mediaItemCount) {
-                                mc.seekTo(previousCount, 0L)
-                                mc.prepare()
-                                mc.play()
-                            }
-                        }
-                    }
-                }
-            } finally {
-                if (activeRadioSeedId == seedTrack.id) {
-                    activeRadioSeedId = null
-                    advanceWhenRadioArrives = false
-                    _state.update { it.copy(isFetchingRadio = false) }
-                }
+    fun retryCurrentTrack() {
+        audioFormatMonitor.reportPlaybackError(null)
+        withController { mc ->
+            mc.currentMediaItem?.mediaId?.let { id ->
+                streamResolver.clearFailedClients(id)
+                streamResolver.invalidateStream(id)
             }
+            mc.prepare()
+            mc.play()
         }
     }
 
     fun playQueue(tracks: List<Track>, startIndex: Int = 0) {
         if (tracks.isEmpty()) return
-        cancelPendingRadioFetch()
         audioFormatMonitor.reportPlaybackError(null)
         val seenIds = HashSet<String>()
         val seenKeys = HashSet<String>()
@@ -616,9 +548,8 @@ class PlayerController @Inject constructor(
                 mc.play()
             } else if (!isJamGuestMode && _state.value.infiniteRadioEnabled) {
                 val cur = _state.value.currentTrack ?: return@withController
-                advanceWhenRadioArrives = true
-                if (!_state.value.isFetchingRadio) {
-                    appendTasteMatchedRadio(cur, _state.value.queue.map { it.id }.toSet(), forceRadio = true)
+                if (!cur.id.startsWith("local_ms_")) {
+                    audioFormatMonitor.requestRadioFill(cur, force = true, advanceWhenReady = true)
                 }
             }
         }

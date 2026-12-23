@@ -1,7 +1,14 @@
 package com.lowkey.music.ui.components
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -68,6 +75,7 @@ import com.lowkey.music.domain.model.DownloadProgress
 import com.lowkey.music.domain.model.DownloadStatus
 import com.lowkey.music.domain.model.Track
 import com.lowkey.music.ui.theme.LocalDynamicPalette
+import com.lowkey.music.ui.theme.LocalReducedMotion
 import com.lowkey.music.ui.theme.LowKeyColors
 import com.lowkey.music.ui.theme.LowKeyTextStyles
 import com.lowkey.music.ui.theme.artworkGlow
@@ -456,14 +464,13 @@ fun TrackRowItem(
                     modifier = Modifier
                         .size(52.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black.copy(alpha = 0.45f)),
+                        .background(Color.Black.copy(alpha = 0.50f)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.GraphicEq,
-                        contentDescription = null,
-                        tint = if (isPlaying) palette.tertiaryAccent else LowKeyColors.InkPrimary,
-                        modifier = Modifier.size(22.dp)
+                    PlayingEqualizerBars(
+                        isPlaying = isPlaying,
+                        color = if (isPlaying) palette.tertiaryAccent else LowKeyColors.InkPrimary,
+                        modifier = Modifier.size(width = 18.dp, height = 18.dp)
                     )
                 }
             }
@@ -674,4 +681,111 @@ fun formatTimeMs(ms: Long): String {
     } else {
         "%d:%02d".format(minutes, seconds)
     }
+}
+
+/**
+ * Apple Music / Spotify-style 3-bar animated playing indicator.
+ * Respects reduced-motion setting and settles cleanly when paused.
+ */
+@Composable
+fun PlayingEqualizerBars(
+    isPlaying: Boolean,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    val reducedMotion = LocalReducedMotion.current
+    val shouldAnimate = isPlaying && !reducedMotion
+    val h1: Float
+    val h2: Float
+    val h3: Float
+    if (shouldAnimate) {
+        val transition = rememberInfiniteTransition(label = "eqBars")
+        val a by transition.animateFloat(
+            initialValue = 0.25f,
+            targetValue = 0.95f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(420, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "eqBar1"
+        )
+        val b by transition.animateFloat(
+            initialValue = 0.90f,
+            targetValue = 0.28f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(520, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "eqBar2"
+        )
+        val c by transition.animateFloat(
+            initialValue = 0.40f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(380, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "eqBar3"
+        )
+        h1 = a; h2 = b; h3 = c
+    } else {
+        h1 = if (isPlaying) 0.55f else 0.28f
+        h2 = if (isPlaying) 0.90f else 0.36f
+        h3 = if (isPlaying) 0.65f else 0.24f
+    }
+
+    Canvas(modifier = modifier) {
+        val barWidth = size.width * 0.22f
+        val gap = (size.width - barWidth * 3f) / 2f
+        val corner = CornerRadius(barWidth / 2f, barWidth / 2f)
+        val heights = floatArrayOf(h1, h2, h3)
+        for (i in 0..2) {
+            val barH = (size.height * heights[i]).coerceAtLeast(barWidth)
+            val left = i * (barWidth + gap)
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(left, size.height - barH),
+                size = Size(barWidth, barH),
+                cornerRadius = corner
+            )
+        }
+    }
+}
+
+/**
+ * Lightweight GPU-friendly shimmer block for loading skeletons.
+ */
+@Composable
+fun GlassShimmerBox(
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 18.dp
+) {
+    val reducedMotion = LocalReducedMotion.current
+    val baseColor = Color.White.copy(alpha = 0.06f)
+    val highlightColor = Color.White.copy(alpha = 0.14f)
+    val shift = if (!reducedMotion) {
+        val transition = rememberInfiniteTransition(label = "shimmer")
+        val p by transition.animateFloat(
+            initialValue = -0.5f,
+            targetValue = 1.5f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1_150, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "shimmerShift"
+        )
+        p
+    } else 0.4f
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(baseColor, highlightColor, baseColor),
+                    start = Offset(shift * 420f - 180f, 0f),
+                    end = Offset(shift * 420f + 180f, 220f)
+                )
+            )
+    )
 }

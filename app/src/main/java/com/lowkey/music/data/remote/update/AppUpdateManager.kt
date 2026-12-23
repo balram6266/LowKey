@@ -108,8 +108,15 @@ class AppUpdateManager @Inject constructor(
     val whatsNewNotes: StateFlow<String?> = _whatsNewNotes.asStateFlow()
 
     private var hasAutoChecked = false
+    private var lastCheckTimeMs = 0L
     private var hasCheckedWhatsNew = false
     private var downloadJob: Job? = null
+
+    fun checkOnResume() {
+        val now = System.currentTimeMillis()
+        if (hasAutoChecked && (now - lastCheckTimeMs) < RESUME_CHECK_INTERVAL_MS) return
+        checkForUpdate(manual = false, ignoreDismissed = false, forceRecheck = hasAutoChecked)
+    }
 
     fun checkWhatsNewOnLaunch() {
         if (hasCheckedWhatsNew) return
@@ -132,10 +139,15 @@ class AppUpdateManager @Inject constructor(
         }
     }
 
-    fun checkForUpdate(manual: Boolean = false, ignoreDismissed: Boolean = false) {
-        if (!manual && !ignoreDismissed && hasAutoChecked) return
+    fun checkForUpdate(
+        manual: Boolean = false,
+        ignoreDismissed: Boolean = false,
+        forceRecheck: Boolean = false
+    ) {
+        if (!manual && !ignoreDismissed && !forceRecheck && hasAutoChecked) return
         if (!manual && !ignoreDismissed) hasAutoChecked = true
         if (_state.value is AppUpdateState.Downloading || _state.value is AppUpdateState.Checking) return
+        lastCheckTimeMs = System.currentTimeMillis()
 
         scope.launch {
             if (manual || ignoreDismissed) {
@@ -147,7 +159,7 @@ class AppUpdateManager @Inject constructor(
                     val lastNotified = runCatching { preferencesRepository.notifiedUpdateTag.first() }.getOrNull()
                     val lastNotifiedAt = runCatching { preferencesRepository.notifiedUpdateAtMs.first() }.getOrDefault(0L)
                     val now = System.currentTimeMillis()
-                    if (lastNotified != latest.tagName || (now - lastNotifiedAt) >= 24L * 60L * 60L * 1000L) {
+                    if (manual || lastNotified != latest.tagName || (now - lastNotifiedAt) >= 24L * 60L * 60L * 1000L) {
                         if (UpdateCheckWorker.postUpdateNotification(context, latest)) {
                             preferencesRepository.setNotifiedUpdateTag(latest.tagName, now)
                         }
@@ -799,16 +811,17 @@ class AppUpdateManager @Inject constructor(
 
     companion object {
         private const val DOWNLOAD_NOTIFICATION_ID = 7042
+        private const val RESUME_CHECK_INTERVAL_MS = 30L * 60L * 1000L
         val RELEASES_PAGE_URL = "https://github.com/${BuildConfig.GITHUB_REPO}/releases"
         private val LATEST_RELEASE_API_URL = "https://api.github.com/repos/${BuildConfig.GITHUB_REPO}/releases/latest"
         private val TAG_RELEASE_API_URL_PREFIX = "https://api.github.com/repos/${BuildConfig.GITHUB_REPO}/releases/tags/"
 
         private val DEFAULT_WHATS_NEW_NOTES = """
             ### Highlights in v${BuildConfig.VERSION_NAME}
-            - Fixed Music Downloads: matched stream client headers on CDN downloads, multi-client fallback (InnerTube + NewPipe + Rescue Search), strict 206 Range safety, and MediaStore + app-private storage fallback.
-            - Download Controls & Error Recovery: cancel active downloads, see exact failure reasons, and retry failed tracks in one tap from Library → Downloads.
-            - Hardened 6x Parallel APK Updater: strict 206 Range validation, 416 offset reset, and canonical GitHub URL fallback when CDN redirect tokens expire.
-            - Playback & UI Polish: extended stream fallback timeout, offline delete confirmation dialog, and up-to-date release notes.
+            - Instant Song Loading: hedged multi-client InnerTube resolver (IOS, Android, VR 1.62 & VisionOS) with client health cooldowns, tight timeouts, and disk-first SimpleCache hits.
+            - Nonstop Auto-Play & Background Radio: Infinite Radio now runs directly inside the playback service with relaxed dedup fallback, decoder fallback, network-switch cache refresh, and smart HTTP 403/error recovery so music never stops mid-queue or screen-off.
+            - Spotify / Apple Music UI Polish: live Up Next Queue tab in Now Playing, animated equalizer bars, smooth artwork & play/pause transitions, shimmer loading skeletons, lighter 120Hz lyrics blur, and one-tap Retry on playback errors.
+            - Smart Update Notifications: automatic foreground resume checks and in-app update badge in Profile → About.
         """.trimIndent()
 
         fun isNewerVersion(remote: String, current: String): Boolean {

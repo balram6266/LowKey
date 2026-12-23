@@ -37,6 +37,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -50,6 +51,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lowkey.music.BuildConfig
 import com.lowkey.music.data.local.prefs.LocalProfilePhoto
@@ -201,6 +205,17 @@ private fun LowKeyRootApp(
             appUpdateViewModel.openFromNotification()
             onConsumedUpdateNotification()
         }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, appUpdateViewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                appUpdateViewModel.checkOnResume()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val playback by nowPlayingViewModel.playbackState.collectAsStateWithLifecycle()
@@ -383,6 +398,7 @@ private fun LowKeyRootApp(
                                     onOpenStats = { showStatsScreen = true },
                                     onAccountSynced = { homeViewModel.refresh() },
                                     onCheckForUpdates = appUpdateViewModel::checkManually,
+                                    availableUpdateTag = (updateState as? AppUpdateState.Available)?.info?.tagName,
                                     bottomContentPadding = bottomPadding,
                                     nowPlayingViewModel = nowPlayingViewModel
                                 )
@@ -538,7 +554,7 @@ private fun FloatingLiquidNavBar(
         shape = RoundedCornerShape(50),
         tintColor = Color(0xFF10121A),
         tintAlpha = 0.44f,
-        blurRadiusDp = 28.dp,
+        blurRadiusDp = 22.dp,
         specularTopAlpha = 0.70f,
         shadowElevation = 24.dp,
         ambientGlowColor = palette.primaryGlow

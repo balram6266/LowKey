@@ -71,6 +71,7 @@ import com.lowkey.music.domain.model.SearchFilter
 import com.lowkey.music.domain.model.Track
 import com.lowkey.music.ui.components.BespokeArtwork
 import com.lowkey.music.ui.components.DeleteDownloadDialog
+import com.lowkey.music.ui.components.GlassShimmerBox
 import com.lowkey.music.ui.components.TrackRowItem
 import com.lowkey.music.ui.theme.LocalDynamicPalette
 import com.lowkey.music.ui.theme.LowKeyColors
@@ -233,6 +234,14 @@ fun SearchScreen(
                         .fillMaxWidth()
                         .onFocusChanged { isSearchFocused = it.isFocused }
                 )
+            }
+            if (uiState.isSearching && uiState.query.isNotBlank()) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = palette.tertiaryAccent
+                )
+                Spacer(modifier = Modifier.width(4.dp))
             }
             if (uiState.query.isNotEmpty()) {
                 IconButton(
@@ -467,14 +476,37 @@ fun SearchScreen(
                 }
 
                 if (uiState.isSearching && uiState.results.tracks.isEmpty()) {
-                    item(key = "searching_spinner") {
-                        Box(
+                    item(key = "searching_shimmer") {
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(180.dp),
-                            contentAlignment = Alignment.Center
+                                .padding(horizontal = 20.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            CircularProgressIndicator(color = palette.tertiaryAccent, strokeWidth = 2.5.dp)
+                            repeat(5) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    GlassShimmerBox(
+                                        cornerRadius = 12.dp,
+                                        modifier = Modifier.size(52.dp)
+                                    )
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        GlassShimmerBox(
+                                            cornerRadius = 6.dp,
+                                            modifier = Modifier.fillMaxWidth(0.72f).height(14.dp)
+                                        )
+                                        GlassShimmerBox(
+                                            cornerRadius = 6.dp,
+                                            modifier = Modifier.fillMaxWidth(0.45f).height(12.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

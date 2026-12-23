@@ -75,7 +75,10 @@ fun Modifier.liquidGlassBackdropSource(
     if (!enabled) this
     else this
         .onGloballyPositioned { coords ->
-            state.sourceOriginInRoot = coords.positionInRoot()
+            val pos = coords.positionInRoot()
+            if (state.sourceOriginInRoot != pos) {
+                state.sourceOriginInRoot = pos
+            }
         }
         .drawWithContent {
             state.graphicsLayer.record {
@@ -151,7 +154,10 @@ fun RealTimeLiquidGlassBox(
     Box(
         modifier = modifier
             .onGloballyPositioned { coords ->
-                containerOriginInRoot = coords.positionInRoot()
+                val pos = coords.positionInRoot()
+                if (containerOriginInRoot != pos) {
+                    containerOriginInRoot = pos
+                }
             }
             .shadow(
                 elevation = shadowElevation,

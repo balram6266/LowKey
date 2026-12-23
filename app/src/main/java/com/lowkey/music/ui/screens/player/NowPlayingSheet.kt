@@ -9,8 +9,11 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -35,6 +38,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AllInclusive
@@ -84,9 +88,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -117,7 +123,8 @@ import kotlin.math.roundToInt
 
 enum class NowPlayingMode {
     ARTWORK,
-    LYRICS
+    LYRICS,
+    QUEUE
 }
 
 @Composable
@@ -132,6 +139,7 @@ fun LiquidGlassMiniPlayer(
 ) {
     val track = playback.currentTrack ?: return
     val palette = LocalDynamicPalette.current
+    val haptics = LocalHapticFeedback.current
     var swipeOffsetX by remember { mutableFloatStateOf(0f) }
     val animatedSwipeX by animateFloatAsState(
         targetValue = swipeOffsetX,
@@ -153,8 +161,14 @@ fun LiquidGlassMiniPlayer(
                     },
                     onDragEnd = {
                         when {
-                            swipeOffsetX < -85f -> onSkipNext()
-                            swipeOffsetX > 85f -> onSkipPrevious()
+                            swipeOffsetX < -85f -> {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSkipNext()
+                            }
+                            swipeOffsetX > 85f -> {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSkipPrevious()
+                            }
                         }
                         swipeOffsetX = 0f
                     },
@@ -164,8 +178,8 @@ fun LiquidGlassMiniPlayer(
             .tactileClickable(pressedScale = 0.985f, onClick = onExpand),
         shape = RoundedCornerShape(50),
         tintColor = palette.deepShadow,
-        tintAlpha = 0.48f,
-        blurRadiusDp = 28.dp,
+        tintAlpha = 0.50f,
+        blurRadiusDp = 22.dp,
         specularTopAlpha = 0.72f,
         shadowElevation = 20.dp,
         ambientGlowColor = palette.primaryGlow
@@ -177,12 +191,18 @@ fun LiquidGlassMiniPlayer(
                     .padding(start = 10.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                BespokeArtwork(
-                    artworkUrl = track.artworkUrl,
-                    contentDescription = track.title,
-                    cornerRadius = 22.dp,
-                    modifier = Modifier.size(44.dp)
-                )
+                AnimatedContent(
+                    targetState = track.artworkUrl,
+                    transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(180)) },
+                    label = "miniArtCrossfade"
+                ) { artUrl ->
+                    BespokeArtwork(
+                        artworkUrl = artUrl,
+                        contentDescription = track.title,
+                        cornerRadius = 22.dp,
+                        modifier = Modifier.size(44.dp)
+                    )
+                }
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -197,9 +217,9 @@ fun LiquidGlassMiniPlayer(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = track.artist,
+                            text = if (playback.isBuffering) "Loading…" else track.artist,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = LowKeyColors.InkSecondary,
+                            color = if (playback.isBuffering) palette.tertiaryAccent else LowKeyColors.InkSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
@@ -218,7 +238,10 @@ fun LiquidGlassMiniPlayer(
                     }
                 }
 
-                IconButton(onClick = onTogglePlayPause) {
+                IconButton(onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onTogglePlayPause()
+                }) {
                     if (playback.isBuffering) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(20.dp),
@@ -226,16 +249,28 @@ fun LiquidGlassMiniPlayer(
                             color = LowKeyColors.InkPrimary
                         )
                     } else {
-                        Icon(
-                            imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = "Play or Pause",
-                            tint = LowKeyColors.InkPrimary,
-                            modifier = Modifier.size(28.dp)
-                        )
+                        AnimatedContent(
+                            targetState = playback.isPlaying,
+                            transitionSpec = {
+                                (fadeIn(tween(140)) + scaleIn(initialScale = 0.82f)) togetherWith
+                                    (fadeOut(tween(100)) + scaleOut(targetScale = 0.82f))
+                            },
+                            label = "miniPlayPauseIcon"
+                        ) { playing ->
+                            Icon(
+                                imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Play or Pause",
+                                tint = LowKeyColors.InkPrimary,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
                     }
                 }
 
-                IconButton(onClick = onSkipNext) {
+                IconButton(onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSkipNext()
+                }) {
                     Icon(
                         imageVector = Icons.Rounded.SkipNext,
                         contentDescription = "Next",
@@ -305,6 +340,7 @@ fun NowPlayingFullScreen(
     val track = playback.currentTrack ?: return
     val downloadProgress = downloads[track.id]
     val palette = LocalDynamicPalette.current
+    val haptics = LocalHapticFeedback.current
 
     var mode by remember { mutableStateOf(NowPlayingMode.ARTWORK) }
     var showSleepTimerSheet by remember { mutableStateOf(false) }
@@ -381,18 +417,25 @@ fun NowPlayingFullScreen(
                         )
                     }
             ) {
-                BespokeArtwork(
-                    artworkUrl = track.artworkUrl,
-                    contentDescription = track.title,
-                    cornerRadius = 0.dp,
-                    hiRes = true,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = artworkZoom
-                            scaleY = artworkZoom
-                        }
-                )
+                AnimatedContent(
+                    targetState = track.id to track.artworkUrl,
+                    transitionSpec = { fadeIn(tween(340)) togetherWith fadeOut(tween(260)) },
+                    label = "fullArtworkCrossfade",
+                    modifier = Modifier.fillMaxSize()
+                ) { (_, artUrl) ->
+                    BespokeArtwork(
+                        artworkUrl = artUrl,
+                        contentDescription = track.title,
+                        cornerRadius = 0.dp,
+                        hiRes = true,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = artworkZoom
+                                scaleY = artworkZoom
+                            }
+                    )
+                }
                 // Subtle top status-bar protective scrim so top frosted buttons stay crisp
                 Box(
                     modifier = Modifier
@@ -558,12 +601,23 @@ fun NowPlayingFullScreen(
                         )
                     }
                     NowPlayingMode.LYRICS -> {
-                        val posMs by viewModel.positionMs.collectAsStateWithLifecycle()
                         LiveLyricsView(
                             lyrics = lyrics,
                             isLoading = isLyricsLoading,
-                            positionMs = posMs,
+                            positionMsFlow = viewModel.positionMs,
                             onSeekToMs = viewModel::seekTo
+                        )
+                    }
+                    NowPlayingMode.QUEUE -> {
+                        QueueView(
+                            queue = playback.queue,
+                            currentIndex = playback.currentIndex,
+                            isPlaying = playback.isPlaying,
+                            onJumpToIndex = viewModel::jumpToQueueIndex,
+                            onMoveItem = viewModel::moveQueueItem,
+                            onRemoveItem = viewModel::removeQueueItem,
+                            infiniteRadioEnabled = playback.infiniteRadioEnabled,
+                            isFetchingRadio = playback.isFetchingRadio
                         )
                     }
                 }
@@ -576,7 +630,7 @@ fun NowPlayingFullScreen(
                     .padding(horizontal = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (mode == NowPlayingMode.LYRICS) {
+                if (mode != NowPlayingMode.ARTWORK) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
                             text = track.title,
@@ -625,13 +679,46 @@ fun NowPlayingFullScreen(
                 )
 
                 playback.playbackError?.let { errMsg ->
-                    Text(
-                        text = errMsg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = LowKeyColors.CrimsonGlow,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .liquidGlass(
+                                shape = RoundedCornerShape(14.dp),
+                                tintColor = LowKeyColors.CrimsonGlow,
+                                tintAlpha = 0.20f,
+                                shadowElevation = 0.dp
+                            )
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = LowKeyColors.CrimsonGlow,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = errMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LowKeyColors.InkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .liquidGlassPill(isSelected = true, accentColor = palette.tertiaryAccent)
+                                .tactileClickable { viewModel.retryCurrentTrack() }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "Retry",
+                                style = LowKeyTextStyles.TabularBadge,
+                                color = LowKeyColors.InkPrimary
+                            )
+                        }
+                    }
                 }
 
                 Row(
@@ -667,7 +754,10 @@ fun NowPlayingFullScreen(
                             .size(72.dp)
                             .clip(CircleShape)
                             .background(Color.White.copy(alpha = 0.96f))
-                            .tactileClickable(pressedScale = 0.90f, onClick = viewModel::togglePlayPause),
+                            .tactileClickable(pressedScale = 0.90f) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                viewModel.togglePlayPause()
+                            },
                         contentAlignment = Alignment.Center
                     ) {
                         if (playback.isBuffering) {
@@ -677,12 +767,21 @@ fun NowPlayingFullScreen(
                                 color = LowKeyColors.VoidBlack
                             )
                         } else {
-                            Icon(
-                                imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = "Play or Pause",
-                                tint = LowKeyColors.VoidBlack,
-                                modifier = Modifier.size(40.dp)
-                            )
+                            AnimatedContent(
+                                targetState = playback.isPlaying,
+                                transitionSpec = {
+                                    (fadeIn(tween(150)) + scaleIn(initialScale = 0.80f)) togetherWith
+                                        (fadeOut(tween(100)) + scaleOut(targetScale = 0.80f))
+                                },
+                                label = "fullPlayPauseIcon"
+                            ) { playing ->
+                                Icon(
+                                    imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = "Play or Pause",
+                                    tint = LowKeyColors.VoidBlack,
+                                    modifier = Modifier.size(40.dp)
+                                )
+                            }
                         }
                     }
 
@@ -718,7 +817,7 @@ fun NowPlayingFullScreen(
                 // Apple Music Style Interactive Volume Slider
                 AppleMusicVolumeSlider()
 
-                // Bottom Utility Strip: Lyrics | Infinite Radio | Sleep
+                // Bottom Utility Strip: Lyrics | Queue | Infinite Radio | Sleep
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
@@ -731,6 +830,16 @@ fun NowPlayingFullScreen(
                         accent = palette.tertiaryAccent,
                         onClick = {
                             mode = if (mode == NowPlayingMode.LYRICS) NowPlayingMode.ARTWORK else NowPlayingMode.LYRICS
+                        }
+                    )
+
+                    ModeActionPill(
+                        icon = Icons.AutoMirrored.Rounded.QueueMusic,
+                        label = "Queue",
+                        selected = mode == NowPlayingMode.QUEUE,
+                        accent = palette.primaryGlow,
+                        onClick = {
+                            mode = if (mode == NowPlayingMode.QUEUE) NowPlayingMode.ARTWORK else NowPlayingMode.QUEUE
                         }
                     )
 
@@ -1081,9 +1190,9 @@ private fun ModeActionPill(
         modifier = Modifier
             .liquidGlassPill(isSelected = selected, accentColor = accent)
             .tactileClickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Icon(
             imageVector = icon,

@@ -3,12 +3,23 @@ package com.lowkey.music.player.service
 import com.lowkey.music.domain.model.AudioQualityTier
 import com.lowkey.music.domain.model.AudioStreamFormatInfo
 import com.lowkey.music.domain.model.StreamSource
+import com.lowkey.music.domain.model.Track
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
+
+data class RadioQueueRequest(
+    val seedTrack: Track,
+    val force: Boolean = false,
+    val advanceWhenReady: Boolean = false
+)
 
 interface StreamResolver {
     suspend fun resolveStream(trackId: String): StreamSource?
@@ -17,11 +28,18 @@ interface StreamResolver {
         excludedClients: Set<String> = emptySet()
     ): StreamSource? = resolveStream(trackId)
     suspend fun prewarmStream(trackId: String) {}
-    fun invalidateStream(trackId: String, failedClient: String? = null) {}
+    fun invalidateStream(trackId: String, failedClient: String? = null, isHardError: Boolean = false) {}
+    fun clearFailedClients(trackId: String) {}
+    fun reportClientSuccess(trackId: String, clientName: String?) {}
+    fun invalidateAllCachedStreams() {}
 }
 
 interface RadioProvider {
-    suspend fun getTasteMatchedRadio(seedTrack: com.lowkey.music.domain.model.Track, excludeIds: Set<String> = emptySet()): List<com.lowkey.music.domain.model.Track>
+    suspend fun getTasteMatchedRadio(
+        seedTrack: Track,
+        excludeIds: Set<String> = emptySet(),
+        bypassCache: Boolean = false
+    ): List<Track>
 }
 
 @Singleton
@@ -32,9 +50,39 @@ class AudioFormatMonitor @Inject constructor() {
     private val _playbackError = MutableStateFlow<String?>(null)
     val playbackError: StateFlow<String?> = _playbackError.asStateFlow()
 
+    private val _isFetchingRadio = MutableStateFlow(false)
+    val isFetchingRadio: StateFlow<Boolean> = _isFetchingRadio.asStateFlow()
+
+    private val _radioRequests = MutableSharedFlow<RadioQueueRequest>(
+        extraBufferCapacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val radioRequests: SharedFlow<RadioQueueRequest> = _radioRequests.asSharedFlow()
+
+    @Volatile
+    var isJamGuestMode: Boolean = false
+
     private val resolvedStreams = ConcurrentHashMap<String, StreamSource>()
     private val localSourceHints = ConcurrentHashMap<String, Pair<String?, String?>>()
     private val trackHints = ConcurrentHashMap<String, Pair<String, String>>()
+
+    fun setFetchingRadio(fetching: Boolean) {
+        _isFetchingRadio.value = fetching
+    }
+
+    fun requestRadioFill(
+        seedTrack: Track,
+        force: Boolean = false,
+        advanceWhenReady: Boolean = false
+    ) {
+        _radioRequests.tryEmit(
+            RadioQueueRequest(
+                seedTrack = seedTrack,
+                force = force,
+                advanceWhenReady = advanceWhenReady
+            )
+        )
+    }
 
     fun registerLocalSource(trackId: String, contentUri: String?, localFilePath: String?) {
         if (!contentUri.isNullOrBlank() || !localFilePath.isNullOrBlank()) {

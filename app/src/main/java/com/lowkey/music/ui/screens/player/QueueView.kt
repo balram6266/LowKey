@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -15,9 +16,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AllInclusive
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DragHandle
-import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -37,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.lowkey.music.domain.model.Track
 import com.lowkey.music.ui.components.BespokeArtwork
+import com.lowkey.music.ui.components.PlayingEqualizerBars
 import com.lowkey.music.ui.theme.LocalDynamicPalette
 import com.lowkey.music.ui.theme.LowKeyColors
 import com.lowkey.music.ui.theme.liquidGlass
@@ -50,6 +53,8 @@ fun QueueView(
     onJumpToIndex: (Int) -> Unit,
     onMoveItem: (Int, Int) -> Unit,
     onRemoveItem: (Int) -> Unit,
+    infiniteRadioEnabled: Boolean = true,
+    isFetchingRadio: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalDynamicPalette.current
@@ -81,7 +86,11 @@ fun QueueView(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            itemsIndexed(queue, key = { idx, t -> "${idx}_${t.id}" }) { index, track ->
+            itemsIndexed(
+                items = queue,
+                key = { idx, t -> "${idx}_${t.id}" },
+                contentType = { _, _ -> "queue_item" }
+            ) { index, track ->
                 val isCurrent = index == currentIndex
                 val isDragging = index == draggingIndex
 
@@ -169,13 +178,12 @@ fun QueueView(
                         )
                     }
                     if (isCurrent) {
-                        Icon(
-                            imageVector = Icons.Rounded.GraphicEq,
-                            contentDescription = null,
-                            tint = if (isPlaying) palette.tertiaryAccent else LowKeyColors.InkSecondary,
+                        PlayingEqualizerBars(
+                            isPlaying = isPlaying,
+                            color = if (isPlaying) palette.tertiaryAccent else LowKeyColors.InkSecondary,
                             modifier = Modifier
                                 .padding(horizontal = 6.dp)
-                                .size(18.dp)
+                                .size(width = 18.dp, height = 16.dp)
                         )
                     } else {
                         IconButton(
@@ -190,6 +198,46 @@ fun QueueView(
                             )
                         }
                     }
+                }
+            }
+
+            if (infiniteRadioEnabled) {
+                item(key = "infinite_radio_footer", contentType = "footer") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp, horizontal = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (isFetchingRadio) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = LowKeyColors.OpusTeal
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Queueing more taste-matched songs…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = LowKeyColors.OpusTeal
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.AllInclusive,
+                                contentDescription = null,
+                                tint = LowKeyColors.OpusTeal,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(7.dp))
+                            Text(
+                                text = "Infinite Radio on • Auto-plays continuously",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = LowKeyColors.InkSecondary
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
                 }
             }
         }

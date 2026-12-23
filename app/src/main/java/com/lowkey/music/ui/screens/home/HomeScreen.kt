@@ -72,6 +72,8 @@ import com.lowkey.music.domain.model.ReelsCategory
 import com.lowkey.music.domain.model.Track
 import com.lowkey.music.ui.components.BespokeArtwork
 import com.lowkey.music.ui.components.DeleteDownloadDialog
+import com.lowkey.music.ui.components.GlassShimmerBox
+import com.lowkey.music.ui.components.PlayingEqualizerBars
 import com.lowkey.music.ui.components.TrackRowItem
 import com.lowkey.music.ui.components.UserProfileAvatar
 import com.lowkey.music.ui.theme.LocalDynamicPalette
@@ -619,18 +621,8 @@ fun HomeScreen(
         }
 
         if (uiState.isLoading && uiState.sections.isEmpty() && isOnline) {
-            item(key = "loading") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(300.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator(
-                        color = palette.tertiaryAccent,
-                        strokeWidth = 2.5.dp
-                    )
-                }
+            item(key = "loading_skeleton") {
+                HomeLoadingSkeleton()
             }
         } else if (uiState.sections.isEmpty()) {
             if (isOnline) {
@@ -663,6 +655,8 @@ fun HomeScreen(
                 item(key = "hero_quick_picks") {
                     QuickPicksHeroCarousel(
                         section = heroSection,
+                        currentTrackId = playback.currentTrack?.id,
+                        isPlaying = playback.isPlaying,
                         onTrackClick = { track -> viewModel.playSingleWithRadio(track) },
                         onArtistClick = { track ->
                             onOpenArtist(ArtistTarget(track.artistId, track.artist, track.artworkUrl))
@@ -734,7 +728,6 @@ private fun TrendingOnReelsView(
     bottomContentPadding: Dp
 ) {
     val palette = LocalDynamicPalette.current
-    var pendingDeleteOfflineTrack by remember { mutableStateOf<Track?>(null) }
     var pendingDeleteTrack by remember { mutableStateOf<Track?>(null) }
 
     LazyColumn(
@@ -910,7 +903,6 @@ private fun MoodGenreExploreView(
     bottomContentPadding: Dp
 ) {
     val palette = LocalDynamicPalette.current
-    var pendingDeleteOfflineTrack by remember { mutableStateOf<Track?>(null) }
     var pendingDeleteTrack by remember { mutableStateOf<Track?>(null) }
     LazyColumn(
         modifier = Modifier
@@ -1012,13 +1004,65 @@ private fun MoodGenreExploreView(
 }
 
 @Composable
+private fun HomeLoadingSkeleton() {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            GlassShimmerBox(
+                cornerRadius = 8.dp,
+                modifier = Modifier.width(150.dp).height(24.dp)
+            )
+            GlassShimmerBox(
+                cornerRadius = 28.dp,
+                modifier = Modifier.fillMaxWidth().height(232.dp)
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            GlassShimmerBox(
+                cornerRadius = 8.dp,
+                modifier = Modifier.width(180.dp).height(20.dp)
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                repeat(2) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        GlassShimmerBox(
+                            cornerRadius = 18.dp,
+                            modifier = Modifier.fillMaxWidth().height(144.dp)
+                        )
+                        GlassShimmerBox(
+                            cornerRadius = 6.dp,
+                            modifier = Modifier.fillMaxWidth(0.75f).height(14.dp)
+                        )
+                        GlassShimmerBox(
+                            cornerRadius = 6.dp,
+                            modifier = Modifier.fillMaxWidth(0.50f).height(12.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun QuickPicksHeroCarousel(
     section: EditorialSection,
+    currentTrackId: String? = null,
+    isPlaying: Boolean = false,
     onTrackClick: (Track) -> Unit,
     onArtistClick: (Track) -> Unit
 ) {
     val palette = LocalDynamicPalette.current
-    var pendingDeleteOfflineTrack by remember { mutableStateOf<Track?>(null) }
     val items = section.items.take(8)
     if (items.isEmpty()) return
     val pagerState = rememberPagerState(pageCount = { items.size })
@@ -1107,7 +1151,7 @@ private fun QuickPicksHeroCarousel(
                         contentDescription = track.title,
                         cornerRadius = 16.dp,
                         glowColor = palette.primaryGlow,
-                        hiRes = true,
+                        hiRes = false,
                         modifier = Modifier
                             .size(96.dp)
                             .graphicsLayer {
@@ -1133,21 +1177,33 @@ private fun QuickPicksHeroCarousel(
                         )
                     }
 
+                    val isCurrentTrack = track.id == currentTrackId
                     Row(
                         modifier = Modifier
-                            .liquidGlassPill()
+                            .liquidGlassPill(
+                                isSelected = isCurrentTrack,
+                                accentColor = palette.tertiaryAccent
+                            )
                             .padding(horizontal = 18.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = "Play",
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        if (isCurrentTrack) {
+                            PlayingEqualizerBars(
+                                isPlaying = isPlaying,
+                                color = Color.White,
+                                modifier = Modifier.size(width = 14.dp, height = 14.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "Play",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                         Text(
-                            text = "Play",
+                            text = if (isCurrentTrack && isPlaying) "Playing" else "Play",
                             style = MaterialTheme.typography.titleSmall,
                             color = Color.White
                         )
@@ -1168,7 +1224,6 @@ private fun ParallaxGlassTrackShelf(
     onSeeAllClick: (() -> Unit)? = null
 ) {
     val palette = LocalDynamicPalette.current
-    var pendingDeleteOfflineTrack by remember { mutableStateOf<Track?>(null) }
     val listState = rememberLazyListState()
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1246,7 +1301,7 @@ private fun ParallaxGlassTrackShelf(
                                 shape = RoundedCornerShape(22.dp),
                                 tintColor = if (track.id == currentTrackId) palette.primaryGlow else LowKeyColors.GlassTintDark,
                                 tintAlpha = if (track.id == currentTrackId) 0.34f else 0.46f,
-                                shadowElevation = 10.dp
+                                shadowElevation = 0.dp
                             )
                             .tactileClickable(pressedScale = 0.96f) { onTrackClick(track) }
                             .padding(10.dp)

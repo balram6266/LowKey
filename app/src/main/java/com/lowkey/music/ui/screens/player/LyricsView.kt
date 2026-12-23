@@ -30,38 +30,40 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lowkey.music.domain.model.SyncedLyrics
 import com.lowkey.music.ui.theme.LocalDynamicPalette
+import com.lowkey.music.ui.theme.LocalIsLiquidGlassEnabled
 import com.lowkey.music.ui.theme.LowKeyColors
 import com.lowkey.music.ui.theme.LowKeyTextStyles
 import com.lowkey.music.ui.theme.tactileClickable
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.abs
 
 /**
  * Apple Music-style live synced lyrics canvas:
- * - Active line scales up, glows brightly, and smoothly auto-scrolls to center
- * - Inactive lines remain softly blurred & dimmed (alpha = 0.35f)
+ * - Active line index is derived from positionMsFlow with distinctUntilChanged so the LazyColumn
+ *   only recomposes when the lyric line actually advances (not every 200ms)
+ * - Only immediate neighbor lines use GPU blur; distant lines use lightweight alpha fade for 120fps scrolling
  * - Tapping any line seeks the player to that exact timestamp
  */
 @Composable
 fun LiveLyricsView(
     lyrics: SyncedLyrics?,
     isLoading: Boolean,
-    positionMs: Long,
+    positionMsFlow: StateFlow<Long>,
     onSeekToMs: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalDynamicPalette.current
+    val isLiquidGlass = LocalIsLiquidGlassEnabled.current
     val listState = rememberLazyListState()
 
-    val nearBlurEffect = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    val nearBlurEffect = remember(isLiquidGlass) {
+        if (isLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             RenderEffect.createBlurEffect(2.0f, 2.0f, Shader.TileMode.CLAMP).asComposeRenderEffect()
-        } else null
-    }
-    val farBlurEffect = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            RenderEffect.createBlurEffect(3.8f, 3.8f, Shader.TileMode.CLAMP).asComposeRenderEffect()
         } else null
     }
 
@@ -118,9 +120,12 @@ fun LiveLyricsView(
         return
     }
 
-    val activeIndex = remember(lyrics.lines, positionMs) {
-        lyrics.lines.indexOfLast { it.timestampMs <= positionMs + 180L }.coerceAtLeast(0)
+    val activeIndexFlow = remember(lyrics.lines, positionMsFlow) {
+        positionMsFlow
+            .map { pos -> lyrics.lines.indexOfLast { it.timestampMs <= pos + 180L }.coerceAtLeast(0) }
+            .distinctUntilChanged()
     }
+    val activeIndex by activeIndexFlow.collectAsStateWithLifecycle(initialValue = 0)
 
     LaunchedEffect(activeIndex) {
         if (activeIndex in lyrics.lines.indices) {
@@ -139,7 +144,8 @@ fun LiveLyricsView(
     ) {
         itemsIndexed(
             items = lyrics.lines,
-            key = { index, item -> "${index}_${item.timestampMs}" }
+            key = { index, item -> "${index}_${item.timestampMs}" },
+            contentType = { _, _ -> "lyric_line" }
         ) { index, line ->
             val isActive = index == activeIndex
             val distance = abs(index - activeIndex)
@@ -152,8 +158,9 @@ fun LiveLyricsView(
             val alpha by animateFloatAsState(
                 targetValue = when {
                     isActive -> 1.0f
-                    distance == 1 -> 0.42f
-                    else -> 0.30f
+                    distance == 1 -> 0.44f
+                    distance == 2 -> 0.34f
+                    else -> 0.24f
                 },
                 animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
                 label = "lyricAlpha"
@@ -167,9 +174,7 @@ fun LiveLyricsView(
                         scaleY = scale
                         transformOrigin = TransformOrigin(0f, 0.5f)
                         this.alpha = alpha
-                        if (!isActive && distance <= 4) {
-                            renderEffect = if (distance == 1) nearBlurEffect else farBlurEffect
-                        }
+                        renderEffect = if (distance == 1) nearBlurEffect else null
                     }
                     .tactileClickable(pressedScale = 0.97f) {
                         onSeekToMs(line.timestampMs)

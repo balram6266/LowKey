@@ -104,6 +104,7 @@ class NowPlayingViewModel @Inject constructor(
     }
 
     fun togglePlayPause() = playerController.togglePlayPause()
+    fun retryCurrentTrack() = playerController.retryCurrentTrack()
     fun seekTo(ms: Long) = playerController.seekTo(ms)
     fun skipNext() = playerController.skipNext()
     fun skipPrevious(forcePrevious: Boolean = false) = playerController.skipPrevious(forcePrevious)

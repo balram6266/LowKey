@@ -74,6 +74,7 @@ class AppUpdateViewModel @Inject constructor(
     }
 
     fun checkManually() = appUpdateManager.checkForUpdate(manual = true)
+    fun checkOnResume() = appUpdateManager.checkOnResume()
     fun openFromNotification() = appUpdateManager.checkForUpdate(manual = false, ignoreDismissed = true)
     fun dismissForLater(info: AppUpdateInfo) = appUpdateManager.dismissForLater(info)
     fun startDownload(info: AppUpdateInfo) = appUpdateManager.startUpdateDownload(info)

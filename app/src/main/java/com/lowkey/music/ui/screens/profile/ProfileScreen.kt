@@ -98,6 +98,7 @@ fun ProfileScreen(
     onOpenStats: () -> Unit,
     onAccountSynced: () -> Unit,
     onCheckForUpdates: () -> Unit,
+    availableUpdateTag: String? = null,
     bottomContentPadding: Dp,
     viewModel: ProfileViewModel = hiltViewModel(),
     nowPlayingViewModel: NowPlayingViewModel = hiltViewModel()
@@ -403,7 +404,13 @@ fun ProfileScreen(
                             icon = Icons.Rounded.Info,
                             iconTint = LowKeyColors.RoseHighlight,
                             title = "About LowKey Music",
-                            subtitle = "GitHub: balram6266 • X: @BalramSinghJa11",
+                            subtitle = if (availableUpdateTag != null) {
+                                "Update $availableUpdateTag available • Tap to view"
+                            } else {
+                                "v${BuildConfig.VERSION_NAME} • GitHub: balram6266"
+                            },
+                            badgeText = if (availableUpdateTag != null) "UPDATE" else null,
+                            badgeColor = LowKeyColors.OpusTeal,
                             onClick = { onSelectSubpage(ProfileSubpage.ABOUT) }
                         )
                     }
@@ -673,6 +680,8 @@ private fun MinimalSettingsRow(
     iconTint: Color,
     title: String,
     subtitle: String,
+    badgeText: String? = null,
+    badgeColor: Color = LowKeyColors.OpusTeal,
     onClick: () -> Unit
 ) {
     Row(
@@ -695,6 +704,16 @@ private fun MinimalSettingsRow(
         Column(modifier = Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleMedium, color = LowKeyColors.InkPrimary)
             Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = LowKeyColors.InkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (badgeText != null) {
+            Box(
+                modifier = Modifier
+                    .padding(end = 6.dp)
+                    .liquidGlassPill(isSelected = true, accentColor = badgeColor)
+                    .padding(horizontal = 9.dp, vertical = 4.dp)
+            ) {
+                Text(badgeText, style = LowKeyTextStyles.TabularBadge, color = LowKeyColors.InkPrimary)
+            }
         }
         Icon(
             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
@@ -1128,10 +1147,10 @@ private fun AboutSubpage(
                     color = LowKeyColors.InkPrimary
                 )
                 Text(
-                    text = "• Multi-Client Download Engine: resilient 4x parallel 5G/Wi-Fi downloads with matched stream headers, automatic client fallback, MediaStore M4A/Opus indexing, and embedded artwork & metadata.\n" +
-                        "• 6x Parallel APK Auto-Updater: resumable Range update downloads with live MB/s progress, integrity checks, and one-tap install.\n" +
-                        "• Instant Playback & Auto-Recovery: fast direct stream engine with automatic client fallback and pre-resolved Up Next queue.\n" +
-                        "• Live Audio Engine & Visuals: 10-band EQ, Dolby Atmos spatializer, Liquid Glass, Dark Mode, GTA VI Vice Neon, Wi-Fi Jam, AI Playlist Studio, and Song Recognition.",
+                    text = "• Instant Playback Engine: hedged multi-client stream resolver (IOS, Android, VR 1.62 & VisionOS) with client cooldown health tracking and disk-first SimpleCache hits.\n" +
+                        "• Nonstop Auto-Play & Background Radio: service-hosted Infinite Radio with relaxed dedup fallback, decoder fallback, network-switch cache refresh, and smart error recovery.\n" +
+                        "• Spotify / Apple Music UI Polish: Up Next Queue inside Now Playing, animated equalizer bars, smooth artwork & play/pause transitions, shimmer skeletons, lighter 120Hz lyrics blur, and one-tap Retry.\n" +
+                        "• Smart Update Notifications: foreground resume checks, in-app Profile badge, and 6x parallel resumable APK updater.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = LowKeyColors.InkSecondary
                 )
